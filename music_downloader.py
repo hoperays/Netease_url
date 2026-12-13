@@ -16,6 +16,8 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
+import json
 import os
 import re
 import shutil
@@ -25,13 +27,13 @@ from dataclasses import dataclass
 from enum import Enum
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import aiofiles
 import aiohttp
 import requests
 
-from music_api import APIException, NeteaseAPI, load_cookies
+from music_api import APIConstants, APIException, DEFAULT_COOKIE_FILE, NeteaseAPI, load_cookies
 
 
 # ============ 类型定义 ============
@@ -74,6 +76,16 @@ class MusicInfo:
     quality: str
     lyric: str = ""
     tlyric: str = ""
+    album_artist: str = ""
+    track_total: int = 0
+    disc_number: int = 0
+    disc_total: int = 0
+    publish_date: str = ""
+    publisher: str = ""
+    composer: str = ""
+    lyricist: str = ""
+    subtitle: str = ""
+    genre: str = ""
 
 
 @dataclass
@@ -132,16 +144,18 @@ class MusicDownloader:
         download_dir: str = "downloads",
         max_concurrent: int = 3,
         ffmpeg_path: Optional[str] = None,
+        cookie_file: str = DEFAULT_COOKIE_FILE,
     ):
         """
         Args:
-            download_dir: 下载目录
+            download_dir: 下载目录（按需懒创建）
             max_concurrent: 最大并发下载数
             ffmpeg_path: ffmpeg 可执行文件路径，为 None 时启动时检测一次
+            cookie_file: Cookie 文件路径
         """
         self.download_dir = Path(download_dir)
-        self.download_dir.mkdir(exist_ok=True)
         self.max_concurrent = max_concurrent
+        self.cookie_file = cookie_file
 
         self.api = NeteaseAPI()
 
@@ -204,15 +218,206 @@ class MusicDownloader:
             self.ffmpeg_path = path  # 回写缓存
         return path
 
+    # ----------- 元数据解析工具 -----------
+
+    @staticmethod
+    def _parse_disc_number(cd_value: Any) -> int:
+        """解析碟片号（如 '01' / '1' / 'CD2' -> int）"""
+        if cd_value is None:
+            return 0
+        match = re.search(r"(\d+)", str(cd_value))
+        if not match:
+            return 0
+        num = int(match.group(1))
+        return num if num > 0 else 0
+
+    @staticmethod
+    def _format_publish_date(publish_time_ms: Any) -> str:
+        """将网易云毫秒时间戳转为东八区 YYYY-MM-DD 日期字符串"""
+        try:
+            ts = int(publish_time_ms)
+        except (TypeError, ValueError):
+            return ""
+        if ts <= 0:
+            return ""
+        try:
+            tz_cn = datetime.timezone(datetime.timedelta(hours=8))
+            dt = datetime.datetime.fromtimestamp(ts / 1000.0, tz=tz_cn)
+            if 1900 <= dt.year <= 2100:
+                return dt.strftime("%Y-%m-%d")
+        except (OSError, OverflowError, ValueError):
+            pass
+        return ""
+
+    @staticmethod
+    def _normalize_lyric_lines(raw_lyric: str) -> List[str]:
+        """规范化歌词文本，将网易云 JSON 元信息行转为标准 LRC 行"""
+        if not raw_lyric:
+            return []
+        normalized: List[str] = []
+        for raw_line in raw_lyric.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    obj = json.loads(line)
+                    parts = obj.get("c")
+                    if isinstance(parts, list):
+                        text = "".join(str(p.get("tx", "")) for p in parts if isinstance(p, dict)).strip()
+                        if text:
+                            t_ms = int(obj.get("t", 0) or 0)
+                            if t_ms < 0:
+                                t_ms = 0
+                            mins = t_ms // 60000
+                            secs = (t_ms % 60000) / 1000.0
+                            normalized.append(f"[{mins:02d}:{secs:05.2f}]{text}")
+                        continue
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    pass
+            normalized.append(line)
+        return normalized
+
+    @classmethod
+    def _extract_credits_from_lyric(cls, raw_lyric: str) -> Tuple[str, str]:
+        """从歌词头部提取作词/作曲信息，返回 (composer, lyricist)"""
+        composer = ""
+        lyricist = ""
+        ts_prefix = re.compile(r"^(?:\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]\s*)+")
+        invalid_vals = {"无", "纯音乐", "暂无", "-", "—"}
+
+        for line in cls._normalize_lyric_lines(raw_lyric)[:15]:
+            clean = ts_prefix.sub("", line).strip()
+            if not clean:
+                continue
+            if not composer:
+                m = re.match(r"^(?:作曲|曲)\s*[:：]\s*(.+)$", clean)
+                if m:
+                    val = re.sub(r"\s*[/／、,，]\s*", "/", m.group(1).strip())
+                    if val and val not in invalid_vals:
+                        composer = val
+            if not lyricist:
+                m = re.match(r"^(?:作词|词)\s*[:：]\s*(.+)$", clean)
+                if m:
+                    val = re.sub(r"\s*[/／、,，]\s*", "/", m.group(1).strip())
+                    if val and val not in invalid_vals:
+                        lyricist = val
+            if composer and lyricist:
+                break
+        return composer, lyricist
+
+    @staticmethod
+    def _parse_lrc_timestamp_ms(tag: str) -> Optional[int]:
+        """将 [mm:ss.xx] 解析为毫秒整数（用于原文与翻译对齐）"""
+        m = re.match(r"^\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]$", tag)
+        if not m:
+            return None
+        mins = int(m.group(1))
+        secs = int(m.group(2))
+        frac = m.group(3) or "0"
+        if len(frac) == 1:
+            ms = int(frac) * 100
+        elif len(frac) == 2:
+            ms = int(frac) * 10
+        else:
+            ms = int(frac[:3])
+        return mins * 60000 + secs * 1000 + ms
+
+    @classmethod
+    def _merge_lyrics(cls, lyric: str, tlyric: str) -> str:
+        """清理并合并原文与翻译歌词为标准双语 LRC（同时间戳双行格式）"""
+        lrc_lines = cls._normalize_lyric_lines(lyric)
+        if not lrc_lines:
+            return ""
+        tlrc_lines = cls._normalize_lyric_lines(tlyric)
+        if not tlrc_lines:
+            return "\n".join(lrc_lines)
+
+        tag_pattern = re.compile(r"(\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\])")
+        trans_map: Dict[int, str] = {}
+        for line in tlrc_lines:
+            tags = tag_pattern.findall(line)
+            if not tags:
+                continue
+            text = tag_pattern.sub("", line).strip()
+            if not text:
+                continue
+            for tag in tags:
+                ms = cls._parse_lrc_timestamp_ms(tag)
+                if ms is not None and ms not in trans_map:
+                    trans_map[ms] = text
+
+        if not trans_map:
+            return "\n".join(lrc_lines)
+
+        merged: List[str] = []
+        for line in lrc_lines:
+            merged.append(line)
+            tags = tag_pattern.findall(line)
+            if not tags:
+                continue
+            orig_text = tag_pattern.sub("", line).strip()
+            if not orig_text:
+                continue
+            # 仅对单时间戳行追加同时间戳翻译行，避免破坏多时间标签复用行
+            if len(tags) == 1:
+                ms = cls._parse_lrc_timestamp_ms(tags[0])
+                if ms is not None and ms in trans_map:
+                    trans_text = trans_map[ms]
+                    if trans_text and trans_text != orig_text:
+                        merged.append(f"{tags[0]}{trans_text}")
+        return "\n".join(merged)
+
+    @staticmethod
+    def _extract_genre_from_wiki(wiki_result: Dict[str, Any]) -> str:
+        """从网易云歌曲百科响应中提取曲风/流派信息"""
+        if not isinstance(wiki_result, dict):
+            return ""
+        data = wiki_result.get("data") or {}
+        blocks = data.get("blocks") or []
+        genres: List[str] = []
+        seen = set()
+
+        def _add_genre(text: Any) -> None:
+            if not isinstance(text, str):
+                return
+            val = text.strip()
+            if val and val not in seen:
+                seen.add(val)
+                genres.append(val)
+
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            for creative in block.get("creatives") or []:
+                if not isinstance(creative, dict):
+                    continue
+                ctype = (creative.get("creativeType") or "").strip()
+                ui_el = creative.get("uiElement") or {}
+                main_title = ((ui_el.get("mainTitle") or {}).get("title") or "").strip()
+
+                if ctype == "songTag" or main_title in ("曲风", "风格", "流派", "Genre"):
+                    for res in creative.get("resources") or []:
+                        if isinstance(res, dict):
+                            res_title = ((res.get("uiElement") or {}).get("mainTitle") or {}).get("title")
+                            _add_genre(res_title)
+                    for link in ui_el.get("textLinks") or []:
+                        if isinstance(link, dict):
+                            _add_genre(link.get("text"))
+                    for text_item in ui_el.get("descriptions") or []:
+                        if isinstance(text_item, dict):
+                            _add_genre(text_item.get("description"))
+
+        return "/".join(genres)
+
     # ----------- 信息获取 -----------
 
     def get_music_info(self, music_id: int, quality: str = "standard") -> MusicInfo:
         """获取音乐详细信息（同步）"""
         try:
-            cookies = load_cookies()
+            cookies = load_cookies(self.cookie_file)
 
             url_result = self.api.get_song_url(music_id, quality, cookies)
-            print(url_result)
             if not url_result.get("data") or not url_result["data"]:
                 raise DownloadException(f"无法获取音乐ID {music_id} 的播放链接")
 
@@ -227,26 +432,105 @@ class MusicDownloader:
 
             song_detail = detail_result["songs"][0]
 
-            lyric_result = self.api.get_lyric(music_id, cookies)
-            lyric = lyric_result.get("lrc", {}).get("lyric", "") if lyric_result else ""
-            tlyric = lyric_result.get("tlyric", {}).get("lyric", "") if lyric_result else ""
+            # 歌词获取（失败不阻断下载）
+            lyric = ""
+            tlyric = ""
+            try:
+                lyric_result = self.api.get_lyric(music_id, cookies)
+                if lyric_result:
+                    lyric = lyric_result.get("lrc", {}).get("lyric", "") or ""
+                    tlyric = lyric_result.get("tlyric", {}).get("lyric", "") or ""
+            except Exception as e:
+                print(f"获取歌词失败，跳过歌词写入: {e}")
 
-            artists = "/".join(a["name"] for a in song_detail.get("ar", []))
+            artists = "/".join(a["name"] for a in song_detail.get("ar", []) if a.get("name"))
+            album_obj = song_detail.get("al") or {}
+            album_id = album_obj.get("id") or 0
+            pic_url = album_obj.get("picUrl", "") or ""
+            track_number = int(song_detail.get("no") or 0)
+            disc_number = self._parse_disc_number(song_detail.get("cd"))
+
+            # 歌曲副标题 / 别名 / 译名
+            alia_list = [s.strip() for s in (song_detail.get("alia") or []) if isinstance(s, str) and s.strip()]
+            tns_list = [s.strip() for s in (song_detail.get("tns") or []) if isinstance(s, str) and s.strip()]
+            subtitle = " / ".join(alia_list or tns_list)
+
+            # 专辑详情补充：专辑艺术家、发行日期、发行公司、总曲目数、总碟片数
+            album_artist = ""
+            track_total = 0
+            disc_total = 0
+            publish_date = self._format_publish_date(song_detail.get("publishTime"))
+            publisher = ""
+
+            if album_id:
+                try:
+                    album_detail = self.api.get_album_detail(album_id, cookies)
+                    if album_detail:
+                        album_artist = (album_detail.get("artists") or album_detail.get("artist") or "").strip()
+                        publisher = (album_detail.get("company") or "").strip()
+                        album_pub_date = self._format_publish_date(album_detail.get("publishTime"))
+                        if album_pub_date:
+                            publish_date = album_pub_date
+                        if not pic_url and album_detail.get("coverImgUrl"):
+                            pic_url = album_detail["coverImgUrl"]
+
+                        album_songs = album_detail.get("songs") or []
+                        if album_songs:
+                            disc_nums = [self._parse_disc_number(s.get("cd")) for s in album_songs]
+                            valid_discs = [d for d in disc_nums if d > 0]
+                            if valid_discs:
+                                disc_total = max(valid_discs)
+                            if disc_number > 0 and valid_discs:
+                                same_disc = [
+                                    s for s, d in zip(album_songs, disc_nums) if d == disc_number
+                                ]
+                                track_total = len(same_disc)
+                            else:
+                                track_total = len(album_songs)
+                        elif album_detail.get("size"):
+                            track_total = int(album_detail["size"])
+                except Exception as e:
+                    print(f"获取专辑详情失败，使用基础元数据: {e}")
+
+            if disc_number > 0 and disc_total < disc_number:
+                disc_total = disc_number
+            if track_total > 0 and track_number > track_total:
+                track_total = track_number
+
+            composer, lyricist = self._extract_credits_from_lyric(lyric)
+
+            # 歌曲百科补充：曲风/流派（失败或无数据不影响下载）
+            genre = ""
+            try:
+                wiki_result = self.api.get_song_wiki(music_id, cookies)
+                genre = self._extract_genre_from_wiki(wiki_result)
+            except Exception as e:
+                print(f"获取歌曲百科失败，跳过曲风写入: {e}")
 
             return MusicInfo(
                 id=music_id,
                 name=song_detail.get("name", "未知歌曲"),
                 artists=artists or "未知艺术家",
-                album=song_detail.get("al", {}).get("name", "未知专辑"),
-                pic_url=song_detail.get("al", {}).get("picUrl", ""),
+                album=album_obj.get("name", "未知专辑"),
+                pic_url=pic_url,
                 duration=song_detail.get("dt", 0) // 1000,
-                track_number=song_detail.get("no", 0),
+                track_number=track_number,
                 download_url=download_url,
                 file_type=song_data.get("type", "mp3").lower(),
                 file_size=song_data.get("size", 0),
                 quality=quality,
                 lyric=lyric,
                 tlyric=tlyric,
+                album_artist=album_artist or artists or "未知艺术家",
+                track_total=track_total,
+                disc_number=disc_number,
+                disc_total=disc_total,
+                publish_date=publish_date,
+                publisher=publisher,
+                composer=composer,
+                lyricist=lyricist,
+                subtitle=subtitle,
+                genre=genre,
             )
 
         except APIException as e:
@@ -256,15 +540,39 @@ class MusicDownloader:
 
     # ----------- 文件路径 -----------
 
-    def _build_file_path(self, music_info: MusicInfo) -> Path:
+    def build_filename(
+        self,
+        artists: Union[str, Sequence[str]],
+        name: str,
+        file_type: str = "",
+        download_url: str = "",
+    ) -> str:
+        """按「歌手名 - 歌曲名.文件类型」规范生成安全文件名，多歌手以 & 分隔"""
+        if isinstance(artists, str):
+            artist_parts = [part.strip() for part in artists.split("/") if part.strip()]
+        else:
+            artist_parts = [str(part).strip() for part in (artists or []) if str(part).strip()]
+        artist_clean = "&".join(artist_parts) or "未知艺术家"
+        song_clean = (name or "").strip() or "未知歌曲"
+        safe = self._sanitize_filename(f"{artist_clean} - {song_clean}")
+        ext = self._determine_file_extension(download_url, api_type=file_type)
+        return f"{safe}{ext}"
+
+    def _build_file_path(
+        self,
+        music_info: MusicInfo,
+        target_dir: Optional[Union[str, Path]] = None,
+    ) -> Path:
         """根据 MusicInfo 生成下载文件路径"""
-        filename = f"{music_info.artists} - {music_info.name}"
-        safe = self._sanitize_filename(filename)
-        ext = self._determine_file_extension(
-            music_info.download_url,
-            api_type=music_info.file_type,
+        base_dir = Path(target_dir) if target_dir is not None else self.download_dir
+        base_dir.mkdir(parents=True, exist_ok=True)
+        filename = self.build_filename(
+            artists=music_info.artists,
+            name=music_info.name,
+            file_type=music_info.file_type,
+            download_url=music_info.download_url,
         )
-        return self.download_dir / f"{safe}{ext}"
+        return base_dir / filename
 
     # ----------- 下载（同步） -----------
 
@@ -272,14 +580,16 @@ class MusicDownloader:
         self,
         music_id: int,
         quality: str = "standard",
+        target_dir: Optional[Union[str, Path]] = None,
+        overwrite: bool = True,
     ) -> DownloadResult:
-        """同步下载音乐到本地"""
+        """同步下载音乐到本地（默认实时覆盖并原子落盘，保证与网易云一致）"""
+        tmp_path: Optional[Path] = None
         try:
             music_info = self.get_music_info(music_id, quality)
-            file_path = self._build_file_path(music_info)
+            file_path = self._build_file_path(music_info, target_dir=target_dir)
 
-            # 已存在则直接返回
-            if file_path.exists():
+            if not overwrite and file_path.exists():
                 return DownloadResult(
                     success=True,
                     file_path=str(file_path),
@@ -287,16 +597,29 @@ class MusicDownloader:
                     music_info=music_info,
                 )
 
+            # 先写入临时文件（保留原扩展名，便于 ffmpeg 正确识别格式）
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".dl_",
+                suffix=file_path.suffix,
+                dir=str(file_path.parent),
+            )
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+
             # 流式下载
             response = requests.get(music_info.download_url, stream=True, timeout=30)
             response.raise_for_status()
-            with open(file_path, "wb") as f:
+            with open(tmp_path, "wb") as f:
                 for chunk in response.iter_content(chunk_size=8192):
                     if chunk:
                         f.write(chunk)
 
             # 写入元数据（失败不影响主流程）
-            self._write_metadata_with_ffmpeg(file_path, music_info)
+            self._write_metadata_with_ffmpeg(tmp_path, music_info)
+
+            # 原子落盘，避免中断残留半截文件
+            os.replace(tmp_path, file_path)
+            tmp_path = None
 
             return DownloadResult(
                 success=True,
@@ -311,6 +634,12 @@ class MusicDownloader:
             return DownloadResult(success=False, error_message=f"下载请求失败: {e}")
         except Exception as e:
             return DownloadResult(success=False, error_message=f"下载过程中发生错误: {e}")
+        finally:
+            if tmp_path and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
 
     # ----------- 下载（异步） -----------
 
@@ -318,13 +647,16 @@ class MusicDownloader:
         self,
         music_id: int,
         quality: str = "standard",
+        target_dir: Optional[Union[str, Path]] = None,
+        overwrite: bool = True,
     ) -> DownloadResult:
-        """异步下载音乐到本地"""
+        """异步下载音乐到本地（默认实时覆盖并原子落盘）"""
+        tmp_path: Optional[Path] = None
         try:
             music_info = self.get_music_info(music_id, quality)
-            file_path = self._build_file_path(music_info)
+            file_path = self._build_file_path(music_info, target_dir=target_dir)
 
-            if file_path.exists():
+            if not overwrite and file_path.exists():
                 return DownloadResult(
                     success=True,
                     file_path=str(file_path),
@@ -332,14 +664,25 @@ class MusicDownloader:
                     music_info=music_info,
                 )
 
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".dl_",
+                suffix=file_path.suffix,
+                dir=str(file_path.parent),
+            )
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+
             async with aiohttp.ClientSession() as session:
                 async with session.get(music_info.download_url) as resp:
                     resp.raise_for_status()
-                    async with aiofiles.open(file_path, "wb") as f:
+                    async with aiofiles.open(tmp_path, "wb") as f:
                         async for chunk in resp.content.iter_chunked(8192):
                             await f.write(chunk)
 
-            self._write_metadata_with_ffmpeg(file_path, music_info)
+            self._write_metadata_with_ffmpeg(tmp_path, music_info)
+
+            os.replace(tmp_path, file_path)
+            tmp_path = None
 
             return DownloadResult(
                 success=True,
@@ -354,6 +697,12 @@ class MusicDownloader:
             return DownloadResult(success=False, error_message=f"异步下载请求失败: {e}")
         except Exception as e:
             return DownloadResult(success=False, error_message=f"异步下载过程中发生错误: {e}")
+        finally:
+            if tmp_path and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
 
     # ----------- 下载到内存 -----------
 
@@ -484,20 +833,43 @@ class MusicDownloader:
         )
         # 临时封面文件
         cover_tmp: Optional[str] = None
+        cover_is_webp = False
 
         try:
-            # 下载封面到临时文件
+            # 下载封面到与音频同级的临时目录（不依赖 downloads/ 是否存在）
             if music_info.pic_url:
                 try:
-                    pic_resp = requests.get(music_info.pic_url, timeout=10)
+                    file_path.parent.mkdir(parents=True, exist_ok=True)
+                    pic_headers = {
+                        "User-Agent": APIConstants.USER_AGENT,
+                        "Referer": APIConstants.REFERER,
+                    }
+                    pic_resp = requests.get(music_info.pic_url, headers=pic_headers, timeout=15)
                     pic_resp.raise_for_status()
-                    fd, cover_tmp = tempfile.mkstemp(suffix=".jpg", dir=str(self.download_dir))
+                    pic_bytes = pic_resp.content
+                    if not pic_bytes:
+                        raise ValueError("封面内容为空")
+
+                    if pic_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                        cover_suffix = ".png"
+                    elif pic_bytes[:4] == b"RIFF" and pic_bytes[8:12] == b"WEBP":
+                        cover_suffix = ".webp"
+                        cover_is_webp = True
+                    else:
+                        cover_suffix = ".jpg"
+
+                    fd, cover_tmp = tempfile.mkstemp(
+                        prefix=".cover_",
+                        suffix=cover_suffix,
+                        dir=str(file_path.parent),
+                    )
                     os.close(fd)
                     with open(cover_tmp, "wb") as cf:
-                        cf.write(pic_resp.content)
+                        cf.write(pic_bytes)
                 except Exception as e:
                     print(f"封面下载失败，跳过封面写入: {e}")
                     cover_tmp = None
+                    cover_is_webp = False
 
             # 构造 ffmpeg 命令
             # 顺序: global opts -> -i input1 -> -i input2 -> metadata -> mapping -> -f format -> output
@@ -509,23 +881,15 @@ class MusicDownloader:
             if cover_tmp:
                 cmd += ["-i", cover_tmp]
 
-            # 通用元数据
-            meta = {
-                "title": music_info.name,
-                "artist": music_info.artists,
-                "album": music_info.album,
-                "album_artist": music_info.artists,
-                "comment": "Downloaded from Netease Cloud Music",
-            }
-            if music_info.track_number > 0:
-                meta["track"] = str(music_info.track_number)
-                meta["tracktotal"] = str(music_info.track_number)
-            for k, v in meta.items():
-                if v:
-                    cmd += ["-metadata", f"{k}={v}"]
+            # 按目标音频容器格式构造准确的元数据参数
+            cmd += self._build_metadata_args(file_ext, music_info)
 
             # 各格式的 mapping / 编码选项
-            cmd += self._build_format_args(file_ext, has_cover=bool(cover_tmp))
+            cmd += self._build_format_args(
+                file_ext,
+                has_cover=bool(cover_tmp),
+                convert_cover_to_jpeg=cover_is_webp,
+            )
 
             # -f 必须放在所有 -i 之后（作为 output option）才生效
             if output_format:
@@ -576,14 +940,100 @@ class MusicDownloader:
                 except OSError:
                     pass
 
-    def _build_format_args(self, file_ext: str, has_cover: bool) -> List[str]:
+    def _build_metadata_args(self, file_ext: str, music_info: MusicInfo) -> List[str]:
+        """根据容器格式构造准确的 ffmpeg -metadata 参数"""
+        meta: Dict[str, str] = {
+            "title": music_info.name,
+            "artist": music_info.artists,
+            "album": music_info.album,
+            "album_artist": music_info.album_artist or music_info.artists,
+        }
+
+        if music_info.publish_date:
+            meta["date"] = music_info.publish_date
+        if music_info.genre:
+            meta["genre"] = music_info.genre
+        if music_info.composer:
+            meta["composer"] = music_info.composer
+
+        merged_lyrics = self._merge_lyrics(music_info.lyric, music_info.tlyric)
+        if merged_lyrics:
+            meta["lyrics"] = merged_lyrics
+
+        if file_ext in (".flac", ".ogg", ".opus"):
+            # Vorbis Comment：track/tracktotal 与 disc/disctotal 分开存储
+            if music_info.track_number > 0:
+                meta["track"] = str(music_info.track_number)
+            if music_info.track_total > 0:
+                meta["tracktotal"] = str(music_info.track_total)
+            if music_info.disc_number > 0:
+                meta["disc"] = str(music_info.disc_number)
+            if music_info.disc_total > 0:
+                meta["disctotal"] = str(music_info.disc_total)
+            if music_info.publisher:
+                meta["publisher"] = music_info.publisher
+            if music_info.lyricist:
+                meta["lyricist"] = music_info.lyricist
+            if music_info.subtitle:
+                meta["subtitle"] = music_info.subtitle
+        elif file_ext == ".mp3":
+            # ID3v2.3：TRCK/TPOS 使用 n/total，TEXT/TIT3 对应作词与副标题
+            if music_info.track_number > 0:
+                meta["track"] = (
+                    f"{music_info.track_number}/{music_info.track_total}"
+                    if music_info.track_total > 0
+                    else str(music_info.track_number)
+                )
+            if music_info.disc_number > 0:
+                meta["disc"] = (
+                    f"{music_info.disc_number}/{music_info.disc_total}"
+                    if music_info.disc_total > 0
+                    else str(music_info.disc_number)
+                )
+            if music_info.publisher:
+                meta["publisher"] = music_info.publisher
+            if music_info.lyricist:
+                meta["TEXT"] = music_info.lyricist
+            if music_info.subtitle:
+                meta["TIT3"] = music_info.subtitle
+        else:
+            # MP4 / M4A：trkn/disk 使用 n/total
+            if music_info.track_number > 0:
+                meta["track"] = (
+                    f"{music_info.track_number}/{music_info.track_total}"
+                    if music_info.track_total > 0
+                    else str(music_info.track_number)
+                )
+            if music_info.disc_number > 0:
+                meta["disc"] = (
+                    f"{music_info.disc_number}/{music_info.disc_total}"
+                    if music_info.disc_total > 0
+                    else str(music_info.disc_number)
+                )
+
+        args: List[str] = []
+        for k, v in meta.items():
+            if v:
+                args += ["-metadata", f"{k}={v}"]
+
+        # 不注入默认 comment，保留网易云源文件自带的 comment（若源无注释则自然留空）
+        return args
+
+    def _build_format_args(
+        self,
+        file_ext: str,
+        has_cover: bool,
+        convert_cover_to_jpeg: bool = False,
+    ) -> List[str]:
         """根据文件格式构造 mapping / 编码参数"""
+        video_codec_args = ["-c:v", "mjpeg", "-q:v", "2"] if convert_cover_to_jpeg else ["-c:v", "copy"]
+
         if file_ext == ".mp3":
             # MP3: 封面通过 ID3v2 APIC 帧写入
             if has_cover:
                 return [
                     "-map", "0:a", "-map", "1:v",
-                    "-c:a", "copy", "-c:v", "copy",
+                    "-c:a", "copy", *video_codec_args,
                     "-id3v2_version", "3",
                     "-metadata:s:v", "title=Album cover",
                     "-metadata:s:v", "comment=Cover (front)",
@@ -591,52 +1041,54 @@ class MusicDownloader:
             return ["-map", "0:a", "-c:a", "copy", "-id3v2_version", "3"]
 
         if file_ext == ".flac":
-            # FLAC: 原生支持封面
+            # FLAC: 只映射音频流 + 新封面流，避免与源文件自带封面流冲突，并标记为正面封面
             if has_cover:
                 return [
-                    "-map", "0", "-map", "1",
-                    "-c", "copy",
+                    "-map", "0:a", "-map", "1:v",
+                    "-c:a", "copy", *video_codec_args,
                     "-disposition:v:0", "attached_pic",
+                    "-metadata:s:v", "title=Album cover",
+                    "-metadata:s:v", "comment=Cover (front)",
                 ]
-            return ["-map", "0", "-c", "copy"]
+            return ["-map", "0:a", "-c:a", "copy"]
 
         if file_ext == ".m4a":
             # M4A: AAC 音频 + mp4 容器
             if has_cover:
                 return [
                     "-map", "0:a", "-map", "1:v",
-                    "-c", "copy",
-                    "-disposition:v:0", "attached_pic",
-                    "-metadata:s:v", "title=Album cover",
-                    "-metadata:s:v", "comment=Cover (front)",
-                ]
-            return ["-map", "0:a", "-c:a", "copy"]
-
-        if file_ext == ".mp4":
-            # MP4 (杜比全景声 EAC3 / 其它 mp4 容器音频)
-            # 杜比文件通常无视频流，封面作为 video stream 注入；+faststart 让 moov 在文件头
-            if has_cover:
-                return [
-                    "-map", "0", "-map", "1:v",
-                    "-c", "copy",
+                    "-c:a", "copy", *video_codec_args,
                     "-disposition:v:0", "attached_pic",
                     "-metadata:s:v", "title=Album cover",
                     "-metadata:s:v", "comment=Cover (front)",
                     "-movflags", "+faststart",
                 ]
-            return ["-map", "0", "-c", "copy", "-movflags", "+faststart"]
+            return ["-map", "0:a", "-c:a", "copy", "-movflags", "+faststart"]
+
+        if file_ext == ".mp4":
+            # MP4 (杜比全景声 EAC3 / 其它 mp4 容器音频)
+            if has_cover:
+                return [
+                    "-map", "0:a", "-map", "1:v",
+                    "-c:a", "copy", *video_codec_args,
+                    "-disposition:v:0", "attached_pic",
+                    "-metadata:s:v", "title=Album cover",
+                    "-metadata:s:v", "comment=Cover (front)",
+                    "-movflags", "+faststart",
+                ]
+            return ["-map", "0:a", "-c:a", "copy", "-movflags", "+faststart"]
 
         if file_ext in (".ogg", ".opus"):
             if has_cover:
                 return [
                     "-map", "0:a", "-map", "1:v",
-                    "-c:a", "copy", "-c:v", "copy",
+                    "-c:a", "copy", *video_codec_args,
                 ]
             return ["-map", "0:a", "-c:a", "copy"]
 
         # 默认
         if has_cover:
-            return ["-map", "0:a", "-map", "1:v", "-c", "copy"]
+            return ["-map", "0:a", "-map", "1:v", "-c:a", "copy", *video_codec_args]
         return ["-map", "0:a", "-c:a", "copy"]
 
 
@@ -672,7 +1124,7 @@ if __name__ == "__main__":
         print(f"错误: music_id 必须是整数，收到: {sys.argv[1]!r}")
         sys.exit(1)
 
-    quality = sys.argv[2] if len(sys.argv) > 2 and not sys.argv[2].startswith("--") else "lossless"
+    quality = sys.argv[2] if len(sys.argv) > 2 and not sys.argv[2].startswith("--") else "hires"
     do_download = "--download" in sys.argv
 
     # 打印音乐信息

@@ -5,6 +5,12 @@ services:
       dockerfile: Dockerfile
     env_file:
       - .env
+    environment:
+      COOKIE_FILE: /app/data/cookie.txt
+      DOWNLOADS_DIR: /app/data/downloads
+      HOT_RELOAD: "false"
+    volumes:
+      - ./data:/app/data
     ports:
-      - "5000:5000"
+      - "${PORT:-8080}:${PORT:-8080}"
     restart: unless-stopped

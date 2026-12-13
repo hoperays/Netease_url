@@ -9,10 +9,15 @@
 - 二维码登录
 """
 
+import base64
+import io
 import json
 import os
+import re
+import shutil
 import urllib.parse
 import time
+from pathlib import Path
 from random import randrange
 from typing import Dict, List, Optional, Tuple, Any
 from hashlib import md5
@@ -50,6 +55,7 @@ class APIConstants:
     SEARCH_API = 'https://music.163.com/api/cloudsearch/pc'
     PLAYLIST_DETAIL_API = 'https://music.163.com/api/v6/playlist/detail'
     ALBUM_DETAIL_API = 'https://music.163.com/api/v1/album/'
+    SONG_WIKI_API = 'https://interface3.music.163.com/eapi/song/wiki/summary'
     QR_UNIKEY_API = 'https://interface3.music.163.com/eapi/login/qrcode/unikey'
     QR_LOGIN_API = 'https://interface3.music.163.com/eapi/login/qrcode/client/login'
     
@@ -268,6 +274,39 @@ class NeteaseAPI:
             raise APIException(f"获取歌词请求失败: {e}")
         except json.JSONDecodeError as e:
             raise APIException(f"解析歌词响应失败: {e}")
+
+    def get_song_wiki(self, song_id: int, cookies: Dict[str, str]) -> Dict[str, Any]:
+        """获取歌曲音乐百科信息（含曲风/流派等）
+
+        Args:
+            song_id: 歌曲ID
+            cookies: 用户cookies
+
+        Returns:
+            歌曲百科响应字典
+
+        Raises:
+            APIException: API调用失败时抛出
+        """
+        try:
+            config = APIConstants.DEFAULT_CONFIG.copy()
+            config["requestId"] = str(randrange(20000000, 30000000))
+
+            payload = {
+                'songId': song_id,
+                'header': json.dumps(config),
+            }
+
+            params = self.crypto_utils.encrypt_params(APIConstants.SONG_WIKI_API, payload)
+            response_text = self.http_client.post_request(APIConstants.SONG_WIKI_API, params, cookies)
+
+            result = json.loads(response_text)
+            if result.get('code') != 200:
+                raise APIException(f"获取歌曲百科失败: {result.get('message', '未知错误')}")
+
+            return result
+        except (json.JSONDecodeError, KeyError) as e:
+            raise APIException(f"解析歌曲百科响应失败: {e}")
     
     def search_music(self, keywords: str, cookies: Dict[str, str], limit: int = 10) -> List[Dict[str, Any]]:
         """搜索音乐
@@ -408,12 +447,25 @@ class NeteaseAPI:
                 raise APIException(f"获取专辑详情失败: {result.get('message', '未知错误')}")
             
             album = result.get('album', {})
+            album_artists = [
+                a.get('name', '').strip()
+                for a in album.get('artists', [])
+                if a.get('name')
+            ]
+            primary_artist = (album.get('artist', {}).get('name') or '').strip()
+            if not album_artists and primary_artist:
+                album_artists = [primary_artist]
+
             info = {
                 'id': album.get('id'),
                 'name': album.get('name'),
-                'coverImgUrl': self.get_pic_url(album.get('pic')),
-                'artist': album.get('artist', {}).get('name', ''),
+                'coverImgUrl': album.get('picUrl') or self.get_pic_url(album.get('pic')),
+                'artist': primary_artist or (album_artists[0] if album_artists else ''),
+                'artists': '/'.join(album_artists),
                 'publishTime': album.get('publishTime'),
+                'company': (album.get('company') or '').strip(),
+                'size': album.get('size', 0),
+                'subType': (album.get('subType') or '').strip(),
                 'description': album.get('description', ''),
                 'songs': []
             }
@@ -424,7 +476,9 @@ class NeteaseAPI:
                     'name': song['name'],
                     'artists': '/'.join(artist['name'] for artist in song['ar']),
                     'album': song['al']['name'],
-                    'picUrl': self.get_pic_url(song['al'].get('pic'))
+                    'picUrl': song['al'].get('picUrl') or self.get_pic_url(song['al'].get('pic')),
+                    'no': song.get('no', 0),
+                    'cd': song.get('cd', ''),
                 })
             
             return info
@@ -511,6 +565,68 @@ class QRLoginManager:
         except (json.JSONDecodeError, KeyError) as e:
             raise APIException(f"解析二维码key响应失败: {e}")
     
+    @staticmethod
+    def build_qr_url(unikey: str) -> str:
+        """构建二维码对应的网易云登录链接"""
+        return f'https://music.163.com/login?codekey={unikey}'
+
+    def generate_qr_image_base64(self, unikey: str) -> str:
+        """生成二维码的 SVG Data URI（不依赖 Pillow）
+
+        Args:
+            unikey: 二维码 key
+
+        Returns:
+            形如 ``data:image/svg+xml;base64,...`` 的字符串
+        """
+        try:
+            import qrcode
+            import qrcode.image.svg
+        except ImportError as e:
+            raise APIException("缺少 qrcode 依赖，请先安装: pip install qrcode") from e
+
+        try:
+            qr = qrcode.QRCode(
+                version=None,
+                error_correction=qrcode.constants.ERROR_CORRECT_M,
+                box_size=8,
+                border=2,
+            )
+            qr.add_data(self.build_qr_url(unikey))
+            qr.make(fit=True)
+
+            buf = io.BytesIO()
+            img = qr.make_image(image_factory=qrcode.image.svg.SvgPathImage)
+            img.save(buf)
+            encoded = base64.b64encode(buf.getvalue()).decode('ascii')
+            return f"data:image/svg+xml;base64,{encoded}"
+        except Exception as e:
+            raise APIException(f"生成二维码图片失败: {e}") from e
+
+    @staticmethod
+    def _extract_cookies_from_response(response: requests.Response) -> Dict[str, str]:
+        """从登录响应中提取 Cookie 字典"""
+        cookie_dict: Dict[str, str] = {}
+
+        # 优先使用 requests 解析好的 CookieJar（能正确处理 Expires 中的逗号）
+        try:
+            for k, v in response.cookies.get_dict().items():
+                if k and v:
+                    cookie_dict[k] = v
+        except Exception:
+            pass
+
+        # 兜底从原始 Set-Cookie 头提取关键字段
+        raw_set_cookie = response.headers.get('Set-Cookie', '')
+        if raw_set_cookie:
+            for key in ('MUSIC_U', '__csrf', 'NMTID'):
+                if key not in cookie_dict:
+                    match = re.search(rf'(?:^|[,;\s]){re.escape(key)}=([^;,\s]+)', raw_set_cookie)
+                    if match and match.group(1):
+                        cookie_dict[key] = match.group(1)
+
+        return cookie_dict
+
     def create_qr_login(self) -> Optional[str]:
         """创建登录二维码并在控制台显示
         
@@ -527,7 +643,7 @@ class QRLoginManager:
             
             # 创建二维码
             qr = qrcode.QRCode()
-            qr.add_data(f'https://music.163.com/login?codekey={unikey}')
+            qr.add_data(self.build_qr_url(unikey))
             qr.make(fit=True)
             
             # 在控制台显示二维码
@@ -540,7 +656,65 @@ class QRLoginManager:
         except Exception as e:
             print(f"创建二维码失败: {e}")
             return None
-    
+
+    def check_qr_status(self, unikey: str) -> Dict[str, Any]:
+        """检查二维码登录状态并返回结构化结果
+
+        Args:
+            unikey: 二维码 key
+
+        Returns:
+            包含 code / status / message / cookies 等字段的字典
+        """
+        try:
+            config = APIConstants.DEFAULT_CONFIG.copy()
+            config["requestId"] = str(randrange(20000000, 30000000))
+
+            payload = {
+                'key': unikey,
+                'type': 1,
+                'header': json.dumps(config)
+            }
+
+            params = self.crypto_utils.encrypt_params(APIConstants.QR_LOGIN_API, payload)
+            response = self.http_client.post_request_full(APIConstants.QR_LOGIN_API, params, {})
+
+            result = json.loads(response.text)
+            code = result.get('code', -1)
+            cookie_dict: Dict[str, str] = {}
+
+            if code == 803:
+                cookie_dict = self._extract_cookies_from_response(response)
+                status_str = 'success'
+                message = result.get('message') or '登录成功'
+            elif code == 801:
+                status_str = 'waiting'
+                message = result.get('message') or '等待扫码'
+            elif code == 802:
+                status_str = 'scanned'
+                message = result.get('message') or '已扫码，请在手机上确认登录'
+            elif code == 800:
+                status_str = 'expired'
+                message = result.get('message') or '二维码已过期，请刷新重试'
+            else:
+                status_str = 'error'
+                message = result.get('message') or f'登录异常（状态码: {code}）'
+
+            status_info: Dict[str, Any] = {
+                'code': code,
+                'status': status_str,
+                'message': message,
+                'cookies': cookie_dict,
+            }
+            if result.get('nickname'):
+                status_info['nickname'] = result['nickname']
+            if result.get('avatarUrl'):
+                status_info['avatar_url'] = result['avatarUrl']
+
+            return status_info
+        except (json.JSONDecodeError, KeyError) as e:
+            raise APIException(f"解析登录状态响应失败: {e}")
+
     def check_qr_login(self, unikey: str) -> Tuple[int, Dict[str, str]]:
         """检查二维码登录状态
         
@@ -553,32 +727,8 @@ class QRLoginManager:
         Raises:
             APIException: API调用失败时抛出
         """
-        try:
-            config = APIConstants.DEFAULT_CONFIG.copy()
-            config["requestId"] = str(randrange(20000000, 30000000))
-            
-            payload = {
-                'key': unikey,
-                'type': 1,
-                'header': json.dumps(config)
-            }
-            
-            params = self.crypto_utils.encrypt_params(APIConstants.QR_LOGIN_API, payload)
-            response = self.http_client.post_request_full(APIConstants.QR_LOGIN_API, params, {})
-            
-            result = json.loads(response.text)
-            cookie_dict = {}
-            
-            if result.get('code') == 803:
-                # 登录成功，提取cookie
-                all_cookies = response.headers.get('Set-Cookie', '').split(', ')
-                for cookie_str in all_cookies:
-                    if 'MUSIC_U=' in cookie_str:
-                        cookie_dict['MUSIC_U'] = cookie_str.split('MUSIC_U=')[1].split(';')[0]
-            
-            return result.get('code', -1), cookie_dict
-        except (json.JSONDecodeError, KeyError) as e:
-            raise APIException(f"解析登录状态响应失败: {e}")
+        status_info = self.check_qr_status(unikey)
+        return status_info['code'], status_info['cookies']
     
     def qr_login(self) -> Optional[str]:
         """完整的二维码登录流程
@@ -596,11 +746,17 @@ class QRLoginManager:
                 
                 if code == 803:
                     print("\n登录成功！")
-                    return f"MUSIC_U={cookies['MUSIC_U']};os=pc;appver=8.9.70;"
+                    if 'MUSIC_U' not in cookies:
+                        print("登录成功但未获取到 MUSIC_U Cookie")
+                        return None
+                    return format_cookie_string(cookies)
                 elif code == 801:
                     print("\r等待扫码...", end='')
                 elif code == 802:
                     print("\r扫码成功，请在手机上确认登录...", end='')
+                elif code == 800:
+                    print("\n二维码已过期，请重新生成")
+                    return None
                 else:
                     print(f"\n登录失败，错误码：{code}")
                     return None
@@ -711,6 +867,54 @@ def parse_cookie_string(cookie_string: str) -> Dict[str, str]:
         if key and value:
             cookies[key] = value
     return cookies
+
+
+def format_cookie_string(cookies: Dict[str, str]) -> str:
+    """将 Cookie 字典格式化为写入 cookie.txt 的标准字符串"""
+    merged = {k.strip(): str(v).strip() for k, v in cookies.items() if k and v}
+    merged.setdefault("os", "pc")
+    merged.setdefault("appver", "8.9.70")
+    return "; ".join(f"{k}={v}" for k, v in merged.items())
+
+
+def save_cookies(
+    cookie_string: str,
+    path: str = DEFAULT_COOKIE_FILE,
+    backup: bool = False,
+) -> Path:
+    """将 Cookie 字符串安全写入 cookie.txt（写入前可备份旧文件）"""
+    cleaned = (cookie_string or "").strip()
+    if not cleaned:
+        raise ValueError("Cookie 内容不能为空")
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if backup and target.exists():
+        backup_path = target.with_name(f"{target.name}.bak")
+        try:
+            shutil.copy2(target, backup_path)
+        except OSError:
+            pass
+
+    tmp_path = target.with_name(f".{target.name}.tmp")
+    tmp_path.write_text(cleaned + "\n", encoding="utf-8")
+    os.replace(tmp_path, target)
+    return target
+
+
+def clear_cookies(path: str = DEFAULT_COOKIE_FILE, backup: bool = False) -> bool:
+    """清除 cookie.txt（删除前可备份）"""
+    target = Path(path)
+    if not target.exists():
+        return True
+    if backup:
+        backup_path = target.with_name(f"{target.name}.bak")
+        try:
+            shutil.copy2(target, backup_path)
+        except OSError:
+            pass
+    target.unlink()
+    return True
 
 
 if __name__ == "__main__":

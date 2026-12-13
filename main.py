@@ -8,41 +8,139 @@
 - 健康检查
 """
 
+import datetime
 import logging
+import os
+import shutil
 import sys
+import tempfile
 import time
 import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Any, Optional, Tuple
 from urllib.parse import quote
-from flask import Flask, request, send_file, render_template, Response
+from flask import Flask, request, render_template, Response
 
 try:
     from music_api import (
-        NeteaseAPI, APIException, QualityLevel,
+        NeteaseAPI, QRLoginManager, APIException,
         url_v1, name_v1, lyric_v1, search_music,
         playlist_detail, album_detail,
-        load_cookies,
+        DEFAULT_COOKIE_FILE, load_cookies, format_cookie_string,
+        save_cookies, clear_cookies,
     )
-    from music_downloader import MusicDownloader, DownloadException, AudioFormat
+    from music_downloader import MusicDownloader, DownloadException
 except ImportError as e:
     print(f"导入模块失败: {e}")
     print("请确保所有依赖模块存在且可用")
     sys.exit(1)
 
 
+ENV_FILE = Path(__file__).resolve().parent / '.env'
+VALID_QUALITIES = (
+    'standard', 'exhigh', 'lossless', 'hires',
+    'sky', 'jyeffect', 'jymaster', 'vivid', 'dolby',
+)
+
+
+def _load_dotenv_file(path: Path = ENV_FILE) -> Dict[str, str]:
+    """轻量解析 .env 文件（不污染 os.environ，便于热重载时读取最新 .env）"""
+    values: Dict[str, str] = {}
+    if not path.is_file():
+        return values
+    try:
+        for raw_line in path.read_text(encoding='utf-8').splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith('#'):
+                continue
+            if line.startswith('export '):
+                line = line[7:].strip()
+            if '=' not in line:
+                continue
+            key, val = line.split('=', 1)
+            key = key.strip()
+            val = val.strip()
+            if not key:
+                continue
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                val = val[1:-1]
+            else:
+                # 去除未加引号的行内注释（例如 PORT=8080 # comment）
+                if ' #' in val:
+                    val = val.split(' #', 1)[0].strip()
+            values[key] = val
+    except OSError:
+        pass
+    return values
+
+
+def _parse_bool(val: Optional[str], default: bool) -> bool:
+    if val is None or val == '':
+        return default
+    lowered = val.strip().lower()
+    if lowered in ('1', 'true', 'yes', 'on'):
+        return True
+    if lowered in ('0', 'false', 'no', 'off'):
+        return False
+    return default
+
+
+def _parse_int(val: Optional[str], default: int) -> int:
+    if val is None or val == '':
+        return default
+    try:
+        return int(val.strip())
+    except ValueError:
+        return default
+
+
 @dataclass
 class APIConfig:
-    """API配置类"""
+    """API配置类（优先读取系统环境变量，其次读取项目根目录 .env）"""
     host: str = '0.0.0.0'
-    port: int = 5000
+    port: int = 8080
+    hot_reload: bool = True
     debug: bool = False
+    default_quality: str = 'hires'
+    cookie_file: str = DEFAULT_COOKIE_FILE
+    backup_cookie: bool = False
     downloads_dir: str = 'downloads'
     max_file_size: int = 500 * 1024 * 1024  # 500MB
     request_timeout: int = 30
     log_level: str = 'INFO'
     cors_origins: str = '*'
+
+    @classmethod
+    def from_env(cls, env_path: Path = ENV_FILE) -> 'APIConfig':
+        dotenv_values = _load_dotenv_file(env_path)
+
+        def get_val(key: str, default: str = '') -> str:
+            env_v = os.environ.get(key)
+            if env_v is not None and env_v != '':
+                return env_v
+            return dotenv_values.get(key, default)
+
+        default_quality = get_val('DEFAULT_QUALITY', 'hires').strip().lower()
+        if default_quality not in VALID_QUALITIES:
+            default_quality = 'hires'
+
+        log_level = get_val('LOG_LEVEL', 'INFO').strip().upper()
+        if not hasattr(logging, log_level):
+            log_level = 'INFO'
+
+        return cls(
+            host=get_val('HOST', '0.0.0.0').strip() or '0.0.0.0',
+            port=_parse_int(get_val('PORT', '8080'), 8080),
+            hot_reload=_parse_bool(get_val('HOT_RELOAD', 'true'), True),
+            debug=_parse_bool(get_val('DEBUG', 'false'), False),
+            default_quality=default_quality,
+            cookie_file=get_val('COOKIE_FILE', DEFAULT_COOKIE_FILE).strip() or DEFAULT_COOKIE_FILE,
+            backup_cookie=_parse_bool(get_val('BACKUP_COOKIE', 'false'), False),
+            downloads_dir=get_val('DOWNLOADS_DIR', 'downloads').strip() or 'downloads',
+            log_level=log_level,
+            cors_origins=get_val('CORS_ORIGINS', '*').strip() or '*',
+        )
 
 
 class APIResponse:
@@ -80,51 +178,65 @@ class MusicAPIService:
         self.config = config
         self.logger = self._setup_logger()
         self.netease_api = NeteaseAPI()
-        self.downloader = MusicDownloader()
-
-        # 创建下载目录
+        self.qr_manager = QRLoginManager()
+        self.cookie_file = config.cookie_file
         self.downloads_path = Path(config.downloads_dir)
-        self.downloads_path.mkdir(exist_ok=True)
+        self.downloader = MusicDownloader(
+            download_dir=config.downloads_dir,
+            cookie_file=config.cookie_file,
+        )
 
-        self.logger.info(f"音乐API服务初始化完成，下载目录: {self.downloads_path.absolute()}")
+        self.logger.info(
+            f"音乐API服务初始化完成（默认音质: {config.default_quality}, "
+            f"热重载: {'开启' if config.hot_reload else '关闭'}）"
+        )
     
     def _setup_logger(self) -> logging.Logger:
-        """设置日志记录器"""
+        """设置日志记录器（仅输出到控制台）"""
         logger = logging.getLogger('music_api')
         logger.setLevel(getattr(logging, self.config.log_level.upper()))
         
         if not logger.handlers:
-            # 控制台处理器
             console_handler = logging.StreamHandler()
             console_formatter = logging.Formatter(
                 '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
             )
             console_handler.setFormatter(console_formatter)
             logger.addHandler(console_handler)
-            
-            # 文件处理器
-            try:
-                file_handler = logging.FileHandler('music_api.log', encoding='utf-8')
-                file_formatter = logging.Formatter(
-                    '%(asctime)s - %(name)s - %(levelname)s - %(funcName)s:%(lineno)d - %(message)s'
-                )
-                file_handler.setFormatter(file_formatter)
-                logger.addHandler(file_handler)
-            except Exception as e:
-                logger.warning(f"无法创建日志文件: {e}")
         
         return logger
     
     def _get_cookies(self) -> Dict[str, str]:
         """直接从 cookie.txt 读取并解析为 dict"""
         try:
-            cookies = load_cookies()
+            cookies = load_cookies(self.cookie_file)
             if not cookies:
                 self.logger.warning("cookie.txt 为空或不存在，部分接口（VIP 音质）将不可用")
             return cookies
         except Exception as e:
             self.logger.error(f"读取 cookie.txt 异常: {e}")
             return {}
+
+    def get_login_status(self) -> Dict[str, Any]:
+        """获取当前本地 cookie.txt 的登录状态信息（不暴露敏感值）"""
+        cookie_path = Path(self.cookie_file)
+        cookies = load_cookies(self.cookie_file)
+        important_keys = ('MUSIC_U', '__csrf', 'NMTID')
+        present_keys = [k for k in important_keys if k in cookies]
+        last_modified = None
+        if cookie_path.exists():
+            try:
+                mtime = cookie_path.stat().st_mtime
+                last_modified = datetime.datetime.fromtimestamp(mtime).strftime('%Y-%m-%d %H:%M:%S')
+            except OSError:
+                pass
+        return {
+            'logged_in': 'MUSIC_U' in cookies,
+            'has_cookie': bool(cookies),
+            'cookie_count': len(cookies),
+            'important_cookies': present_keys,
+            'last_modified': last_modified,
+        }
     
     def _extract_music_id(self, id_or_url: str) -> str:
         """提取音乐ID"""
@@ -202,8 +314,11 @@ class MusicAPIService:
 
 
 # 创建Flask应用和服务实例
-config = APIConfig()
+config = APIConfig.from_env()
 app = Flask(__name__)
+if config.hot_reload or config.debug:
+    app.config['TEMPLATES_AUTO_RELOAD'] = True
+    app.jinja_env.auto_reload = True
 api_service = MusicAPIService(config)
 
 
@@ -252,7 +367,7 @@ def handle_internal_error(e):
 @app.route('/')
 def index() -> str:
     """首页路由"""
-    return render_template('index.html')
+    return render_template('index.html', default_quality=config.default_quality)
 
 
 @app.route('/health', methods=['GET'])
@@ -260,7 +375,7 @@ def health_check():
     """健康检查API"""
     try:
         # 检查 Cookie 状态：直接读 cookie.txt
-        cookies = load_cookies()
+        cookies = load_cookies(api_service.cookie_file)
         cookie_status = 'valid' if cookies else 'invalid'
 
         health_info = {
@@ -288,7 +403,7 @@ def get_song_info():
         data = api_service._safe_get_request_data()
         song_ids = data.get('ids') or data.get('id')
         url = data.get('url')
-        level = data.get('level', 'lossless')
+        level = data.get('level') or config.default_quality
         info_type = data.get('type', 'url')
         
         # 参数验证
@@ -299,9 +414,8 @@ def get_song_info():
         music_id = api_service._extract_music_id(song_ids or url)
         
         # 验证音质参数
-        valid_levels = ['standard', 'exhigh', 'lossless', 'hires', 'sky', 'jyeffect', 'jymaster', 'vivid', 'dolby']
-        if level not in valid_levels:
-            return APIResponse.error(f"无效的音质参数，支持: {', '.join(valid_levels)}")
+        if level not in VALID_QUALITIES:
+            return APIResponse.error(f"无效的音质参数，支持: {', '.join(VALID_QUALITIES)}")
         
         # 验证类型参数
         valid_types = ['url', 'name', 'lyric', 'json']
@@ -487,12 +601,13 @@ def get_album():
 @app.route('/download', methods=['GET', 'POST'])
 @app.route('/Download', methods=['GET', 'POST'])  # 向后兼容
 def download_music_api():
-    """下载音乐API"""
+    """下载音乐API（实时从网易云拉取最新音频与元数据；文件下载使用临时目录，发送后自动清理）"""
+    temp_dir: Optional[Path] = None
     try:
         # 获取请求参数
         data = api_service._safe_get_request_data()
         music_id = data.get('id')
-        quality = data.get('quality', 'lossless')
+        quality = data.get('quality') or config.default_quality
         return_format = data.get('format', 'file')  # file 或 json
         
         # 参数验证
@@ -501,109 +616,203 @@ def download_music_api():
             return validation_error
         
         # 验证音质参数
-        valid_qualities = ['standard', 'exhigh', 'lossless', 'hires', 'sky', 'jyeffect', 'jymaster', 'vivid', 'dolby']
-        if quality not in valid_qualities:
-            return APIResponse.error(f"无效的音质参数，支持: {', '.join(valid_qualities)}")
+        if quality not in VALID_QUALITIES:
+            return APIResponse.error(f"无效的音质参数，支持: {', '.join(VALID_QUALITIES)}")
         
         # 验证返回格式
         if return_format not in ['file', 'json']:
             return APIResponse.error("返回格式只支持 'file' 或 'json'")
         
         music_id = api_service._extract_music_id(music_id)
-        cookies = api_service._get_cookies()
-        
-        # 获取音乐基本信息
-        song_info = name_v1(music_id)
-        if not song_info or 'songs' not in song_info or not song_info['songs']:
-            return APIResponse.error("未找到音乐信息", 404)
-        
-        # 获取音乐下载链接
-        url_info = url_v1(music_id, quality, cookies)
-        if not url_info or 'data' not in url_info or not url_info['data'] or not url_info['data'][0].get('url'):
-            return APIResponse.error("无法获取音乐下载链接，可能是版权限制或音质不支持", 404)
-        
-        # 构建音乐信息
-        song_data = song_info['songs'][0]
-        url_data = url_info['data'][0]
-        
-        music_info = {
-            'id': music_id,
-            'name': song_data['name'],
-            'artist_string': ', '.join(artist['name'] for artist in song_data['ar']),
-            'album': song_data['al']['name'],
-            'pic_url': song_data['al']['picUrl'],
-            'file_type': url_data['type'],
-            'file_size': url_data['size'],
-            'duration': song_data.get('dt', 0),
-            'download_url': url_data['url']
-        }
-        
-        # 生成安全文件名
-        safe_name = f"{music_info['name']} [{quality}]"
-        safe_name = ''.join(c for c in safe_name if c not in r'<>:"/\|?*')
-        filename = f"{safe_name}.{music_info['file_type']}"
-        
-        file_path = api_service.downloads_path / filename
-        
-        # 检查文件是否已存在
-        if file_path.exists():
-            api_service.logger.info(f"文件已存在: {filename}")
+
+        # file 模式走独立临时目录（发完即删，不留服务端缓存）；json 模式实时落盘到 downloads_path
+        if return_format == 'file':
+            temp_dir = Path(tempfile.mkdtemp(prefix='netease_dl_'))
+            target_dir = temp_dir
         else:
-            # 使用优化后的下载器下载
-            try:
-                download_result = api_service.downloader.download_music_file(
-                    music_id, quality
-                )
-                
-                if not download_result.success:
-                    return APIResponse.error(f"下载失败: {download_result.error_message}", 500)
-                
-                file_path = Path(download_result.file_path)
-                api_service.logger.info(f"下载完成: {filename}")
-                
-            except DownloadException as e:
-                api_service.logger.error(f"下载异常: {e}")
-                return APIResponse.error(f"下载失败: {str(e)}", 500)
-        
+            target_dir = api_service.downloads_path
+
+        try:
+            download_result = api_service.downloader.download_music_file(
+                music_id, quality, target_dir=target_dir, overwrite=True
+            )
+        except DownloadException as e:
+            if temp_dir:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            api_service.logger.error(f"下载异常: {e}")
+            msg = str(e)
+            status_code = 404 if ('无法获取' in msg or '未找到' in msg or '无可用' in msg) else 500
+            return APIResponse.error(f"下载失败: {msg}", status_code)
+
+        if not download_result.success or not download_result.file_path:
+            if temp_dir:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            return APIResponse.error(f"下载失败: {download_result.error_message}", 500)
+
+        file_path = Path(download_result.file_path)
+        filename = file_path.name
+        info = download_result.music_info
+        file_type = (info.file_type if info and info.file_type else file_path.suffix.lstrip('.')) or 'flac'
+        actual_size = file_path.stat().st_size if file_path.exists() else download_result.file_size
+        api_service.logger.info(f"下载完成: {filename}")
+
         # 根据返回格式返回结果
         if return_format == 'json':
             response_data = {
                 'music_id': music_id,
-                'name': music_info['name'],
-                'artist': music_info['artist_string'],
-                'album': music_info['album'],
+                'name': info.name if info else file_path.stem,
+                'artist': info.artists if info else '',
+                'album': info.album if info else '',
                 'quality': quality,
                 'quality_name': api_service._get_quality_display_name(quality),
-                'file_type': music_info['file_type'],
-                'file_size': music_info['file_size'],
-                'file_size_formatted': api_service._format_file_size(music_info['file_size']),
+                'file_type': file_type,
+                'file_size': actual_size,
+                'file_size_formatted': api_service._format_file_size(actual_size),
                 'file_path': str(file_path.absolute()),
                 'filename': filename,
-                'duration': music_info['duration']
+                'duration': info.duration if info else 0,
             }
             return APIResponse.success(response_data, "下载完成")
         else:
-            # 返回文件下载
             if not file_path.exists():
+                if temp_dir:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
                 return APIResponse.error("文件不存在", 404)
-            
+
             try:
-                response = send_file(
-                    str(file_path),
-                    as_attachment=True,
-                    download_name=filename,
-                    mimetype=f"audio/{music_info['file_type']}"
+                cleanup_dir = temp_dir
+                encoded_filename = quote(filename, safe='')
+
+                def _stream_and_cleanup():
+                    try:
+                        with open(file_path, 'rb') as f:
+                            while True:
+                                chunk = f.read(65536)
+                                if not chunk:
+                                    break
+                                yield chunk
+                    finally:
+                        if cleanup_dir:
+                            shutil.rmtree(cleanup_dir, ignore_errors=True)
+
+                response = Response(
+                    _stream_and_cleanup(),
+                    mimetype=f"audio/{file_type}",
+                    direct_passthrough=True,
+                )
+                response.headers['Content-Length'] = str(actual_size)
+                response.headers['Content-Disposition'] = (
+                    f"attachment; filename=\"music.{file_type}\"; filename*=UTF-8''{encoded_filename}"
                 )
                 response.headers['X-Download-Message'] = 'Download completed successfully'
-                response.headers['X-Download-Filename'] = quote(filename, safe='')
+                response.headers['X-Download-Filename'] = encoded_filename
                 return response
             except Exception as e:
+                if temp_dir:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
                 api_service.logger.error(f"发送文件失败: {e}")
                 return APIResponse.error(f"文件发送失败: {str(e)}", 500)
             
     except Exception as e:
+        if temp_dir:
+            shutil.rmtree(temp_dir, ignore_errors=True)
         api_service.logger.error(f"下载音乐异常: {e}\n{traceback.format_exc()}")
         return APIResponse.error(f"下载异常: {str(e)}", 500)
+
+
+@app.route('/qr/status', methods=['GET'])
+def qr_login_status():
+    """查询当前 Cookie 登录状态"""
+    try:
+        status_info = api_service.get_login_status()
+        return APIResponse.success(status_info, "获取登录状态成功")
+    except Exception as e:
+        api_service.logger.error(f"获取登录状态异常: {e}\n{traceback.format_exc()}")
+        return APIResponse.error(f"获取登录状态失败: {str(e)}", 500)
+
+
+@app.route('/qr/create', methods=['GET', 'POST'])
+def qr_create():
+    """生成网易云音乐登录二维码"""
+    try:
+        unikey = api_service.qr_manager.generate_qr_key()
+        if not unikey:
+            return APIResponse.error("生成二维码 key 失败，请稍后重试", 500)
+
+        qr_url = api_service.qr_manager.build_qr_url(unikey)
+        qr_image = api_service.qr_manager.generate_qr_image_base64(unikey)
+
+        return APIResponse.success(
+            {
+                'unikey': unikey,
+                'qr_url': qr_url,
+                'qr_image': qr_image,
+            },
+            "二维码生成成功"
+        )
+    except APIException as e:
+        api_service.logger.error(f"生成二维码失败: {e}")
+        return APIResponse.error(f"生成二维码失败: {str(e)}", 502)
+    except Exception as e:
+        api_service.logger.error(f"生成二维码异常: {e}\n{traceback.format_exc()}")
+        return APIResponse.error(f"生成二维码失败: {str(e)}", 500)
+
+
+@app.route('/qr/check', methods=['GET', 'POST'])
+def qr_check():
+    """轮询二维码扫码登录状态，登录成功后自动保存 cookie.txt"""
+    try:
+        data = api_service._safe_get_request_data()
+        unikey = (data.get('unikey') or data.get('key') or '').strip()
+
+        validation_error = api_service._validate_request_params({'unikey': unikey})
+        if validation_error:
+            return validation_error
+
+        status_info = api_service.qr_manager.check_qr_status(unikey)
+        response_data: Dict[str, Any] = {
+            'code': status_info['code'],
+            'status': status_info['status'],
+            'message': status_info['message'],
+            'saved': False,
+        }
+        if status_info.get('nickname'):
+            response_data['nickname'] = status_info['nickname']
+        if status_info.get('avatar_url'):
+            response_data['avatar_url'] = status_info['avatar_url']
+
+        if status_info['status'] == 'success':
+            cookies = status_info.get('cookies') or {}
+            if 'MUSIC_U' not in cookies:
+                return APIResponse.error("登录成功但未获取到有效的 MUSIC_U Cookie", 500)
+
+            cookie_str = format_cookie_string(cookies)
+            save_cookies(cookie_str, path=api_service.cookie_file, backup=config.backup_cookie)
+            api_service.logger.info("二维码登录成功，已更新 cookie.txt")
+
+            response_data['saved'] = True
+            response_data['message'] = '登录成功，Cookie 已保存'
+            response_data['login_status'] = api_service.get_login_status()
+
+        return APIResponse.success(response_data, response_data['message'])
+    except APIException as e:
+        api_service.logger.error(f"检查二维码登录状态失败: {e}")
+        return APIResponse.error(f"检查登录状态失败: {str(e)}", 502)
+    except Exception as e:
+        api_service.logger.error(f"检查二维码登录状态异常: {e}\n{traceback.format_exc()}")
+        return APIResponse.error(f"检查登录状态失败: {str(e)}", 500)
+
+
+@app.route('/qr/logout', methods=['POST'])
+def qr_logout():
+    """退出登录并清除本地 cookie.txt"""
+    try:
+        clear_cookies(path=api_service.cookie_file, backup=config.backup_cookie)
+        api_service.logger.info("已清除 cookie.txt 完成登出")
+        return APIResponse.success(api_service.get_login_status(), "已退出登录")
+    except Exception as e:
+        api_service.logger.error(f"退出登录异常: {e}\n{traceback.format_exc()}")
+        return APIResponse.error(f"退出登录失败: {str(e)}", 500)
 
 
 @app.route('/api/info', methods=['GET'])
@@ -621,13 +830,20 @@ def api_info():
                 '/playlist': 'GET/POST - 获取歌单详情',
                 '/album': 'GET/POST - 获取专辑详情',
                 '/download': 'GET/POST - 下载音乐',
+                '/qr/status': 'GET - 查询登录状态',
+                '/qr/create': 'GET/POST - 生成登录二维码',
+                '/qr/check': 'GET/POST - 轮询二维码登录状态',
+                '/qr/logout': 'POST - 退出登录（清除Cookie）',
                 '/api/info': 'GET - API信息'
             },
-            'supported_qualities': [
-                'standard', 'exhigh', 'lossless', 
-                'hires', 'sky', 'jyeffect', 'jymaster', 'vivid', 'dolby'
-            ],
+            'supported_qualities': list(VALID_QUALITIES),
             'config': {
+                'host': config.host,
+                'port': config.port,
+                'hot_reload': config.hot_reload,
+                'default_quality': config.default_quality,
+                'cookie_file': config.cookie_file,
+                'backup_cookie': config.backup_cookie,
                 'downloads_dir': str(api_service.downloads_path.absolute()),
                 'max_file_size': f"{config.max_file_size // (1024*1024)}MB",
                 'request_timeout': f"{config.request_timeout}s"
@@ -644,31 +860,47 @@ def api_info():
 def start_api_server():
     """启动API服务器"""
     try:
-        print("\n" + "="*60)
-        print("🚀 网易云音乐API服务启动中...")
-        print("="*60)
-        print(f"📡 服务地址: http://{config.host}:{config.port}")
-        print(f"📁 下载目录: {api_service.downloads_path.absolute()}")
-        print(f"📋 日志级别: {config.log_level}")
-        print("\n📚 API端点:")
-        print(f"  ├─ GET  /health        - 健康检查")
-        print(f"  ├─ POST /song          - 获取歌曲信息")
-        print(f"  ├─ POST /search        - 搜索音乐")
-        print(f"  ├─ POST /playlist      - 获取歌单详情")
-        print(f"  ├─ POST /album         - 获取专辑详情")
-        print(f"  ├─ POST /download      - 下载音乐")
-        print(f"  └─ GET  /api/info      - API信息")
-        print("\n🎵 支持的音质:")
-        print(f"  standard, exhigh, lossless, hires, sky, jyeffect, jymaster, vivid, dolby")
-        print("="*60)
-        print(f"⏰ 启动时间: {time.strftime('%Y-%m-%d %H:%M:%S')}")
-        print("🌟 服务已就绪，等待请求...\n")
-        
-        # 启动Flask应用
+        use_reloader = config.hot_reload or config.debug
+        # 开启热重载时仅在子进程打印一次启动横幅，避免刷屏
+        if not use_reloader or os.environ.get('WERKZEUG_RUN_MAIN') == 'true':
+            print("\n" + "="*60)
+            print("🚀 网易云音乐API服务启动中...")
+            print("="*60)
+            print(f"📡 服务地址: http://{config.host}:{config.port}")
+            print(f"🔥 热重载: {'开启（Python + HTML + .env）' if use_reloader else '关闭'}")
+            print(f"🎵 默认音质: {config.default_quality}")
+            print(f"🍪 Cookie文件: {config.cookie_file}")
+            print(f"📁 下载目录: {api_service.downloads_path.absolute()}")
+            print(f"📋 日志级别: {config.log_level}")
+            print("\n📚 API端点:")
+            print(f"  ├─ GET  /health        - 健康检查")
+            print(f"  ├─ POST /song          - 获取歌曲信息")
+            print(f"  ├─ POST /search        - 搜索音乐")
+            print(f"  ├─ POST /playlist      - 获取歌单详情")
+            print(f"  ├─ POST /album         - 获取专辑详情")
+            print(f"  ├─ POST /download      - 下载音乐")
+            print(f"  ├─ GET  /qr/status     - 查询登录状态")
+            print(f"  ├─ POST /qr/create     - 生成登录二维码")
+            print(f"  ├─ GET  /qr/check      - 轮询二维码登录状态")
+            print(f"  ├─ POST /qr/logout     - 退出登录")
+            print(f"  └─ GET  /api/info      - API信息")
+            print("\n🎵 支持的音质:")
+            print(f"  {', '.join(VALID_QUALITIES)}")
+            print("="*60)
+            print(f"⏰ 启动时间: {time.strftime('%Y-%m-%d %H:%M:%S')}")
+            print("🌟 服务已就绪，等待请求...\n")
+
+        extra_files = [str(ENV_FILE)] if (use_reloader and ENV_FILE.is_file()) else None
+
+        # 启动Flask应用（.env 已由 APIConfig.from_env() 解析，关闭 Flask 内置 load_dotenv 避免冗余提示）
         app.run(
             host=config.host,
             port=config.port,
             debug=config.debug,
+            load_dotenv=False,
+            use_reloader=use_reloader,
+            use_debugger=config.debug,
+            extra_files=extra_files,
             threaded=True
         )
         

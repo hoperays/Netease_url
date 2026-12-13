@@ -9,3 +9,8 @@ __pycache__
 *.pyo
 *.pyd
 cookie.txt
+
+data
+downloads
+*.bak
+*.log

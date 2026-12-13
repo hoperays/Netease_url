@@ -1,3 +1,11 @@
-LICENSE
-README.md
-.gitignore
+# 默认忽略全部文件（白名单模式，防止敏感凭证与无关文件进入构建上下文）
+*
+
+# 仅放行容器运行必需的文件
+!requirements.txt
+!main.py
+!music_api.py
+!music_downloader.py
+!qr_login.py
+!templates
+!templates/**
