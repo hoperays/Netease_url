@@ -7,7 +7,7 @@ services:
       - .env
     environment:
       COOKIE_FILE: /app/data/cookie.txt
-      DOWNLOADS_DIR: /app/data/downloads
+      DOWNLOADS_DIR: /app/data/music
       HOT_RELOAD: "false"
     volumes:
       - ./data:/app/data

@@ -11,6 +11,7 @@
 import datetime
 import logging
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -18,7 +19,7 @@ import time
 import traceback
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, List, Optional, Tuple
 from urllib.parse import quote
 from flask import Flask, request, render_template, Response
 
@@ -30,7 +31,10 @@ try:
         DEFAULT_COOKIE_FILE, load_cookies, format_cookie_string,
         save_cookies, clear_cookies,
     )
-    from music_downloader import MusicDownloader, DownloadException
+    from music_downloader import (
+        MusicDownloader, DownloadException,
+        FileSizeLimitExceeded, InsufficientDiskSpaceError,
+    )
 except ImportError as e:
     print(f"导入模块失败: {e}")
     print("请确保所有依赖模块存在且可用")
@@ -105,7 +109,8 @@ class APIConfig:
     default_quality: str = 'hires'
     cookie_file: str = DEFAULT_COOKIE_FILE
     backup_cookie: bool = False
-    downloads_dir: str = 'downloads'
+    downloads_dir: str = 'data/music'
+    remote_max_dir_depth: int = 5
     max_file_size: int = 500 * 1024 * 1024  # 500MB
     request_timeout: int = 30
     log_level: str = 'INFO'
@@ -129,6 +134,14 @@ class APIConfig:
         if not hasattr(logging, log_level):
             log_level = 'INFO'
 
+        remote_max_dir_depth = _parse_int(get_val('REMOTE_MAX_DIR_DEPTH', '5'), 5)
+        if remote_max_dir_depth < 0:
+            remote_max_dir_depth = 5
+
+        max_file_size_mb = _parse_int(get_val('MAX_FILE_SIZE_MB', '500'), 500)
+        if max_file_size_mb < 0:
+            max_file_size_mb = 500
+
         return cls(
             host=get_val('HOST', '0.0.0.0').strip() or '0.0.0.0',
             port=_parse_int(get_val('PORT', '8080'), 8080),
@@ -137,7 +150,9 @@ class APIConfig:
             default_quality=default_quality,
             cookie_file=get_val('COOKIE_FILE', DEFAULT_COOKIE_FILE).strip() or DEFAULT_COOKIE_FILE,
             backup_cookie=_parse_bool(get_val('BACKUP_COOKIE', 'false'), False),
-            downloads_dir=get_val('DOWNLOADS_DIR', 'downloads').strip() or 'downloads',
+            downloads_dir=get_val('DOWNLOADS_DIR', 'data/music').strip() or 'data/music',
+            remote_max_dir_depth=remote_max_dir_depth,
+            max_file_size=max_file_size_mb * 1024 * 1024,
             log_level=log_level,
             cors_origins=get_val('CORS_ORIGINS', '*').strip() or '*',
         )
@@ -145,7 +160,7 @@ class APIConfig:
 
 class APIResponse:
     """API响应工具类"""
-    
+
     @staticmethod
     def success(data: Any = None, message: str = 'success', status_code: int = 200) -> Tuple[Dict[str, Any], int]:
         """成功响应"""
@@ -157,7 +172,7 @@ class APIResponse:
         if data is not None:
             response['data'] = data
         return response, status_code
-    
+
     @staticmethod
     def error(message: str, status_code: int = 400, error_code: str = None) -> Tuple[Dict[str, Any], int]:
         """错误响应"""
@@ -173,7 +188,7 @@ class APIResponse:
 
 class MusicAPIService:
     """音乐API服务类"""
-    
+
     def __init__(self, config: APIConfig):
         self.config = config
         self.logger = self._setup_logger()
@@ -184,18 +199,19 @@ class MusicAPIService:
         self.downloader = MusicDownloader(
             download_dir=config.downloads_dir,
             cookie_file=config.cookie_file,
+            max_file_size=config.max_file_size,
         )
 
         self.logger.info(
             f"音乐API服务初始化完成（默认音质: {config.default_quality}, "
             f"热重载: {'开启' if config.hot_reload else '关闭'}）"
         )
-    
+
     def _setup_logger(self) -> logging.Logger:
         """设置日志记录器（仅输出到控制台）"""
         logger = logging.getLogger('music_api')
         logger.setLevel(getattr(logging, self.config.log_level.upper()))
-        
+
         if not logger.handlers:
             console_handler = logging.StreamHandler()
             console_formatter = logging.Formatter(
@@ -203,9 +219,9 @@ class MusicAPIService:
             )
             console_handler.setFormatter(console_formatter)
             logger.addHandler(console_handler)
-        
+
         return logger
-    
+
     def _get_cookies(self) -> Dict[str, str]:
         """直接从 cookie.txt 读取并解析为 dict"""
         try:
@@ -237,7 +253,7 @@ class MusicAPIService:
             'important_cookies': present_keys,
             'last_modified': last_modified,
         }
-    
+
     def _extract_music_id(self, id_or_url: str) -> str:
         """提取音乐ID"""
         try:
@@ -246,40 +262,40 @@ class MusicAPIService:
                 import requests
                 response = requests.get(id_or_url, allow_redirects=False, timeout=10)
                 id_or_url = response.headers.get('Location', id_or_url)
-            
+
             # 处理网易云链接
             if 'music.163.com' in id_or_url:
                 index = id_or_url.find('id=') + 3
                 if index > 2:
                     return id_or_url[index:].split('&')[0]
-            
+
             # 直接返回ID
             return str(id_or_url).strip()
-            
+
         except Exception as e:
             self.logger.error(f"提取音乐ID失败: {e}")
             return str(id_or_url).strip()
-    
+
     def _format_file_size(self, size_bytes: int) -> str:
         """格式化文件大小"""
         if size_bytes == 0:
             return "0B"
-        
+
         units = ["B", "KB", "MB", "GB", "TB"]
         size = float(size_bytes)
         unit_index = 0
-        
+
         while size >= 1024.0 and unit_index < len(units) - 1:
             size /= 1024.0
             unit_index += 1
-        
+
         return f"{size:.2f}{units[unit_index]}"
-    
+
     def _get_quality_display_name(self, quality: str) -> str:
         """获取音质显示名称"""
         quality_names = {
             'standard': "标准音质",
-            'exhigh': "极高音质", 
+            'exhigh': "极高音质",
             'lossless': "无损音质",
             'hires': "Hi-Res音质",
             'sky': "沉浸环绕声",
@@ -289,14 +305,14 @@ class MusicAPIService:
             'dolby': "杜比全景声"
         }
         return quality_names.get(quality, f"未知音质({quality})")
-    
+
     def _validate_request_params(self, required_params: Dict[str, Any]) -> Optional[Tuple[Dict[str, Any], int]]:
         """验证请求参数"""
         for param_name, param_value in required_params.items():
             if not param_value:
                 return APIResponse.error(f"参数 '{param_name}' 不能为空", 400)
         return None
-    
+
     def _safe_get_request_data(self) -> Dict[str, Any]:
         """安全获取请求数据"""
         try:
@@ -311,6 +327,203 @@ class MusicAPIService:
         except Exception as e:
             self.logger.error(f"获取请求数据失败: {e}")
             return {}
+
+    INVALID_DIR_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+    def _ensure_downloads_root(self) -> Path:
+        """确保远端下载根目录存在并返回规范化绝对路径"""
+        self.downloads_path.mkdir(parents=True, exist_ok=True)
+        return self.downloads_path.resolve()
+
+    @staticmethod
+    def _sanitize_display_path(raw_path: Optional[str], fallback: str) -> str:
+        """将配置路径转为对外展示的相对路径（绝对路径或含 .. 仅保留最后一级名称）"""
+        cleaned = str(raw_path or '').strip().replace('\\', '/').rstrip('/')
+        if not cleaned:
+            return fallback
+        if (
+            Path(cleaned).is_absolute()
+            or cleaned.startswith('/')
+            or cleaned.startswith('~')
+            or ':' in cleaned
+            or '..' in cleaned.split('/')
+        ):
+            name = Path(cleaned).name
+            return fallback if name in ('', '.', '..') else name
+        while cleaned.startswith('./'):
+            cleaned = cleaned[2:]
+        return fallback if cleaned in ('', '.') else cleaned
+
+    def _remote_root_display(self) -> str:
+        """对外展示的远端根目录相对路径"""
+        return self._sanitize_display_path(self.config.downloads_dir, 'music')
+
+    def _cookie_file_display(self) -> str:
+        """对外展示的 Cookie 文件相对路径"""
+        return self._sanitize_display_path(self.config.cookie_file, 'cookie.txt')
+
+    def _format_remote_display(self, rel_path: str = '') -> str:
+        """拼接用于展示的远端相对路径"""
+        root_display = self._remote_root_display()
+        return f"{root_display}/{rel_path}" if rel_path else root_display
+
+    def validate_folder_name(self, name: Optional[str]) -> str:
+        """校验单个目录名称是否合法"""
+        cleaned = str(name or '').strip()
+        if not cleaned:
+            raise ValueError("目录名称不能为空")
+        if cleaned in ('.', '..') or cleaned.startswith('.'):
+            raise ValueError("目录名称不能为 '.'、'..' 或以点号开头")
+        if cleaned.endswith('.'):
+            raise ValueError("目录名称不能以点号结尾")
+        if self.INVALID_DIR_CHARS_RE.search(cleaned):
+            raise ValueError('目录名称不能包含非法字符（/ \\ : * ? " < > |）')
+        if len(cleaned) > 100:
+            raise ValueError("目录名称过长（最多 100 个字符）")
+        return cleaned
+
+    def resolve_remote_dir(self, relative_path: Optional[str] = '') -> Tuple[Path, str]:
+        """将相对路径解析到远端下载根目录内，严防路径穿越"""
+        root_dir = self._ensure_downloads_root()
+        raw = str(relative_path or '').strip().replace('\\', '/')
+        if raw in ('', '.', '/'):
+            return root_dir, ''
+
+        if raw.startswith('/') or raw.startswith('~') or ':' in raw:
+            raise ValueError("目录路径必须为远端根目录内的相对路径")
+
+        raw = raw.rstrip('/')
+        segments: List[str] = []
+        for seg in raw.split('/'):
+            if not seg:
+                raise ValueError("目录路径格式无效")
+            segments.append(self.validate_folder_name(seg))
+
+        if len(segments) > self.config.remote_max_dir_depth:
+            raise ValueError(f"目录嵌套深度不能超过 {self.config.remote_max_dir_depth} 层")
+
+        candidate = root_dir.joinpath(*segments)
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(root_dir):
+            raise ValueError("非法目录路径，禁止访问远端根目录以外的路径")
+
+        return resolved, '/'.join(segments)
+
+    def list_remote_dir(self, relative_path: Optional[str] = '') -> Dict[str, Any]:
+        """浏览远端指定目录的子目录与文件列表"""
+        root_dir = self._ensure_downloads_root()
+        target_dir, clean_rel = self.resolve_remote_dir(relative_path)
+        if not target_dir.exists() or not target_dir.is_dir():
+            raise FileNotFoundError("指定的远端目录不存在")
+
+        directories: List[Dict[str, Any]] = []
+        files: List[Dict[str, Any]] = []
+
+        for entry in target_dir.iterdir():
+            if entry.name.startswith('.'):
+                continue
+            try:
+                resolved_entry = entry.resolve()
+                if not resolved_entry.is_relative_to(root_dir):
+                    continue
+                if entry.is_dir():
+                    child_file_count = 0
+                    child_dir_count = 0
+                    try:
+                        for child in entry.iterdir():
+                            if child.name.startswith('.'):
+                                continue
+                            try:
+                                if not child.resolve().is_relative_to(root_dir):
+                                    continue
+                            except OSError:
+                                continue
+                            if child.is_dir():
+                                child_dir_count += 1
+                            elif child.is_file():
+                                child_file_count += 1
+                    except OSError:
+                        pass
+                    rel = f"{clean_rel}/{entry.name}" if clean_rel else entry.name
+                    directories.append({
+                        'name': entry.name,
+                        'path': rel,
+                        'dir_count': child_dir_count,
+                        'file_count': child_file_count,
+                    })
+                elif entry.is_file():
+                    size = entry.stat().st_size
+                    files.append({
+                        'name': entry.name,
+                        'size': size,
+                        'size_formatted': self._format_file_size(size),
+                    })
+            except OSError:
+                continue
+
+        directories.sort(key=lambda item: item['name'].lower())
+        files.sort(key=lambda item: item['name'].lower())
+
+        root_display = self._remote_root_display()
+        breadcrumbs: List[Dict[str, str]] = [{'name': root_display, 'path': ''}]
+        if clean_rel:
+            acc: List[str] = []
+            for seg in clean_rel.split('/'):
+                acc.append(seg)
+                breadcrumbs.append({'name': seg, 'path': '/'.join(acc)})
+
+        parent_path: Optional[str] = None
+        current_depth = 0
+        if clean_rel:
+            parts = clean_rel.split('/')
+            current_depth = len(parts)
+            parent_path = '/'.join(parts[:-1])
+
+        return {
+            'root_display': root_display,
+            'current_path': clean_rel,
+            'display_path': self._format_remote_display(clean_rel),
+            'parent_path': parent_path,
+            'breadcrumbs': breadcrumbs,
+            'directories': directories,
+            'files': files,
+            'dir_count': len(directories),
+            'file_count': len(files),
+            'current_depth': current_depth,
+            'max_depth': self.config.remote_max_dir_depth,
+            'can_create_dir': current_depth < self.config.remote_max_dir_depth,
+        }
+
+    def create_remote_dir(self, parent_path: Optional[str], name: Optional[str]) -> Dict[str, Any]:
+        """在指定远端父目录下新建子目录"""
+        root_dir = self._ensure_downloads_root()
+        parent_dir, clean_parent = self.resolve_remote_dir(parent_path)
+        if not parent_dir.exists() or not parent_dir.is_dir():
+            raise FileNotFoundError("指定的父目录不存在")
+
+        parent_depth = len(clean_parent.split('/')) if clean_parent else 0
+        if parent_depth + 1 > self.config.remote_max_dir_depth:
+            raise ValueError(f"目录嵌套深度不能超过 {self.config.remote_max_dir_depth} 层")
+
+        folder_name = self.validate_folder_name(name)
+        raw_new_dir = parent_dir / folder_name
+        new_dir = raw_new_dir.resolve()
+        if not new_dir.is_relative_to(root_dir):
+            raise ValueError("非法目录路径，禁止在远端根目录外创建目录")
+
+        if raw_new_dir.is_symlink() or new_dir.exists():
+            if new_dir.is_dir():
+                raise FileExistsError(f"目录 '{folder_name}' 已存在")
+            raise FileExistsError(f"已存在同名文件 '{folder_name}'，无法创建目录")
+
+        new_dir.mkdir(parents=False, exist_ok=False)
+        new_rel = f"{clean_parent}/{folder_name}" if clean_parent else folder_name
+        return {
+            'name': folder_name,
+            'path': new_rel,
+            'parent_path': clean_parent,
+            'display_path': self._format_remote_display(new_rel),
+        }
 
 
 # 创建Flask应用和服务实例
@@ -339,7 +552,7 @@ def after_request(response: Response) -> Response:
     response.headers.add('Access-Control-Allow-Headers', 'Content-Type,Authorization')
     response.headers.add('Access-Control-Allow-Methods', 'GET,POST,OPTIONS')
     response.headers.add('Access-Control-Max-Age', '3600')
-    
+
     # 记录响应信息
     api_service.logger.info(f"响应状态: {response.status_code}")
     return response
@@ -367,7 +580,11 @@ def handle_internal_error(e):
 @app.route('/')
 def index() -> str:
     """首页路由"""
-    return render_template('index.html', default_quality=config.default_quality)
+    return render_template(
+        'index.html',
+        default_quality=config.default_quality,
+        downloads_dir=api_service._remote_root_display(),
+    )
 
 
 @app.route('/health', methods=['GET'])
@@ -383,12 +600,12 @@ def health_check():
             'timestamp': int(time.time()) if 'time' in sys.modules else None,
             'cookie_status': cookie_status,
             'cookie_count': len(cookies),
-            'downloads_dir': str(api_service.downloads_path.absolute()),
+            'downloads_dir': api_service._remote_root_display(),
             'version': '2.0.0'
         }
 
         return APIResponse.success(health_info, "API服务运行正常")
-        
+
     except Exception as e:
         api_service.logger.error(f"健康检查失败: {e}")
         return APIResponse.error(f"健康检查失败: {str(e)}", 500)
@@ -405,25 +622,25 @@ def get_song_info():
         url = data.get('url')
         level = data.get('level') or config.default_quality
         info_type = data.get('type', 'url')
-        
+
         # 参数验证
         if not song_ids and not url:
             return APIResponse.error("必须提供 'ids'、'id' 或 'url' 参数")
-        
+
         # 提取音乐ID
         music_id = api_service._extract_music_id(song_ids or url)
-        
+
         # 验证音质参数
         if level not in VALID_QUALITIES:
             return APIResponse.error(f"无效的音质参数，支持: {', '.join(VALID_QUALITIES)}")
-        
+
         # 验证类型参数
         valid_types = ['url', 'name', 'lyric', 'json']
         if info_type not in valid_types:
             return APIResponse.error(f"无效的类型参数，支持: {', '.join(valid_types)}")
-        
+
         cookies = api_service._get_cookies()
-        
+
         # 根据类型获取不同信息
         if info_type == 'url':
             result = url_v1(music_id, level, cookies)
@@ -442,26 +659,26 @@ def get_song_info():
                 return APIResponse.success(response_data, "获取歌曲URL成功")
             else:
                 return APIResponse.error("获取音乐URL失败，可能是版权限制或音质不支持", 404)
-        
+
         elif info_type == 'name':
             result = name_v1(music_id)
             return APIResponse.success(result, "获取歌曲信息成功")
-        
+
         elif info_type == 'lyric':
             result = lyric_v1(music_id, cookies)
             return APIResponse.success(result, "获取歌词成功")
-        
+
         elif info_type == 'json':
             # 获取完整的歌曲信息（用于前端解析）
             song_info = name_v1(music_id)
             url_info = url_v1(music_id, level, cookies)
             lyric_info = lyric_v1(music_id, cookies)
-            
+
             if not song_info or 'songs' not in song_info or not song_info['songs']:
                 return APIResponse.error("未找到歌曲信息", 404)
-            
+
             song_data = song_info['songs'][0]
-            
+
             # 构建前端期望的响应格式
             response_data = {
                 'id': music_id,
@@ -473,7 +690,7 @@ def get_song_info():
                 'lyric': lyric_info.get('lrc', {}).get('lyric', '') if lyric_info else '',
                 'tlyric': lyric_info.get('tlyric', {}).get('lyric', '') if lyric_info else ''
             }
-            
+
             # 添加URL和大小信息
             if url_info and url_info.get('data') and len(url_info['data']) > 0:
                 url_data = url_info['data'][0]
@@ -487,9 +704,9 @@ def get_song_info():
                     'url': '',
                     'size': '获取失败'
                 })
-            
+
             return APIResponse.success(response_data, "获取歌曲信息成功")
-            
+
     except APIException as e:
         api_service.logger.error(f"API调用失败: {e}")
         return APIResponse.error(f"API调用失败: {str(e)}", 500)
@@ -509,28 +726,28 @@ def search_music_api():
         limit = int(data.get('limit', 30))
         offset = int(data.get('offset', 0))
         search_type = data.get('type', '1')  # 1-歌曲, 10-专辑, 100-歌手, 1000-歌单
-        
+
         # 参数验证
         validation_error = api_service._validate_request_params({'keyword': keyword})
         if validation_error:
             return validation_error
-        
+
         # 限制搜索数量
         if limit > 100:
             limit = 100
-        
+
         cookies = api_service._get_cookies()
         result = search_music(keyword, cookies, limit)
-        
+
         # search_music返回的是歌曲列表，需要包装成前端期望的格式
         if result:
             for song in result:
                 # 添加艺术家字符串（如果需要）
                 if 'artists' in song:
                     song['artist_string'] = song['artists']
-        
+
         return APIResponse.success(result, "搜索完成")
-        
+
     except ValueError as e:
         return APIResponse.error(f"参数格式错误: {str(e)}")
     except Exception as e:
@@ -546,23 +763,23 @@ def get_playlist():
         # 获取请求参数
         data = api_service._safe_get_request_data()
         playlist_id = data.get('id')
-        
+
         # 参数验证
         validation_error = api_service._validate_request_params({'playlist_id': playlist_id})
         if validation_error:
             return validation_error
-        
+
         cookies = api_service._get_cookies()
         result = playlist_detail(playlist_id, cookies)
-        
+
         # 适配前端期望的响应格式
         response_data = {
             'status': 'success',
             'playlist': result
         }
-        
+
         return APIResponse.success(response_data, "获取歌单详情成功")
-        
+
     except Exception as e:
         api_service.logger.error(f"获取歌单异常: {e}\n{traceback.format_exc()}")
         return APIResponse.error(f"获取歌单失败: {str(e)}", 500)
@@ -576,66 +793,140 @@ def get_album():
         # 获取请求参数
         data = api_service._safe_get_request_data()
         album_id = data.get('id')
-        
+
         # 参数验证
         validation_error = api_service._validate_request_params({'album_id': album_id})
         if validation_error:
             return validation_error
-        
+
         cookies = api_service._get_cookies()
         result = album_detail(album_id, cookies)
-        
+
         # 适配前端期望的响应格式
         response_data = {
             'status': 200,
             'album': result
         }
-        
+
         return APIResponse.success(response_data, "获取专辑详情成功")
-        
+
     except Exception as e:
         api_service.logger.error(f"获取专辑异常: {e}\n{traceback.format_exc()}")
         return APIResponse.error(f"获取专辑失败: {str(e)}", 500)
 
 
+@app.route('/remote/dirs', methods=['GET', 'POST'])
+def remote_dirs_api():
+    """浏览或新建远端下载目录（严格限定在 DOWNLOADS_DIR 内）"""
+    try:
+        if request.method == 'GET':
+            rel_path = request.args.get('path', '')
+            result = api_service.list_remote_dir(rel_path)
+            return APIResponse.success(result, "获取远端目录成功")
+        else:
+            data = api_service._safe_get_request_data()
+            parent_path = data.get('parent_path', '')
+            name = data.get('name', '')
+            result = api_service.create_remote_dir(parent_path, name)
+            api_service.logger.info(f"新建远端目录: {result['display_path']}")
+            return APIResponse.success(result, f"目录 '{result['name']}' 创建成功")
+    except ValueError as e:
+        return APIResponse.error(str(e), 400)
+    except FileNotFoundError as e:
+        return APIResponse.error(str(e), 404)
+    except FileExistsError as e:
+        return APIResponse.error(str(e), 409)
+    except PermissionError as e:
+        api_service.logger.error(f"远端目录权限不足: {e}")
+        return APIResponse.error("远端目录权限不足，无法操作", 403)
+    except Exception as e:
+        api_service.logger.error(f"远端目录操作异常: {e}\n{traceback.format_exc()}")
+        return APIResponse.error(f"远端目录操作失败: {str(e)}", 500)
+
+
 @app.route('/download', methods=['GET', 'POST'])
 @app.route('/Download', methods=['GET', 'POST'])  # 向后兼容
 def download_music_api():
-    """下载音乐API（实时从网易云拉取最新音频与元数据；文件下载使用临时目录，发送后自动清理）"""
+    """下载音乐API
+
+    支持两种下载方式：
+    - local（默认，兼容 format=file）：使用临时目录下载并写入元数据，流式返回浏览器后自动清理
+    - remote（兼容 format=json）：直接保存到远端指定目录（位于 DOWNLOADS_DIR 内）并返回 JSON 信息
+    """
     temp_dir: Optional[Path] = None
     try:
         # 获取请求参数
         data = api_service._safe_get_request_data()
         music_id = data.get('id')
         quality = data.get('quality') or config.default_quality
-        return_format = data.get('format', 'file')  # file 或 json
-        
+        download_mode_raw = str(data.get('download_mode') or '').strip().lower()
+        return_format_raw = str(data.get('format') or '').strip().lower()
+        remote_dir = data.get('remote_dir', '')
+        overwrite_raw = data.get('overwrite')
+
         # 参数验证
         validation_error = api_service._validate_request_params({'music_id': music_id})
         if validation_error:
             return validation_error
-        
+
         # 验证音质参数
         if quality not in VALID_QUALITIES:
             return APIResponse.error(f"无效的音质参数，支持: {', '.join(VALID_QUALITIES)}")
-        
-        # 验证返回格式
-        if return_format not in ['file', 'json']:
-            return APIResponse.error("返回格式只支持 'file' 或 'json'")
-        
+
+        # 解析下载模式（优先 download_mode，向下兼容 format=file|json）
+        if download_mode_raw:
+            if download_mode_raw not in ('local', 'remote'):
+                return APIResponse.error("下载方式只支持 'local' 或 'remote'")
+            download_mode = download_mode_raw
+        else:
+            return_format = return_format_raw or 'file'
+            if return_format not in ('file', 'json'):
+                return APIResponse.error("返回格式只支持 'file' 或 'json'")
+            download_mode = 'remote' if return_format == 'json' else 'local'
+
+        # 远端落盘属于服务端写操作，仅允许 POST，防止 GET 预取或链接误触
+        if download_mode == 'remote' and request.method != 'POST':
+            return APIResponse.error("远端下载仅支持 POST 请求", 405)
+
         music_id = api_service._extract_music_id(music_id)
 
-        # file 模式走独立临时目录（发完即删，不留服务端缓存）；json 模式实时落盘到 downloads_path
-        if return_format == 'file':
+        # local 模式走独立临时目录（发完即删）；remote 模式仅允许写入已存在的远端目录
+        clean_rel_dir = ''
+        if download_mode == 'local':
             temp_dir = Path(tempfile.mkdtemp(prefix='netease_dl_'))
             target_dir = temp_dir
+            overwrite = True
         else:
-            target_dir = api_service.downloads_path
+            try:
+                target_dir, clean_rel_dir = api_service.resolve_remote_dir(remote_dir)
+            except ValueError as e:
+                return APIResponse.error(str(e), 400)
+            if not target_dir.exists():
+                return APIResponse.error("指定的远端目录不存在，请先创建目录", 404)
+            if not target_dir.is_dir():
+                return APIResponse.error("指定的远端保存路径不是目录", 400)
+            if overwrite_raw is None or overwrite_raw == '':
+                # 显式 remote 模式默认不覆盖已存在文件，旧 format=json 保持原覆盖语义
+                overwrite = not bool(download_mode_raw)
+            elif isinstance(overwrite_raw, bool):
+                overwrite = overwrite_raw
+            else:
+                overwrite = _parse_bool(str(overwrite_raw), False)
 
         try:
             download_result = api_service.downloader.download_music_file(
-                music_id, quality, target_dir=target_dir, overwrite=True
+                music_id, quality, target_dir=target_dir, overwrite=overwrite
             )
+        except FileSizeLimitExceeded as e:
+            if temp_dir:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            api_service.logger.warning(f"下载中止（超过大小上限）: {e}")
+            return APIResponse.error(f"下载失败: {e}", 413)
+        except InsufficientDiskSpaceError as e:
+            if temp_dir:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            api_service.logger.warning(f"下载中止（磁盘空间不足）: {e}")
+            return APIResponse.error(f"下载失败: {e}", 507)
         except DownloadException as e:
             if temp_dir:
                 shutil.rmtree(temp_dir, ignore_errors=True)
@@ -654,10 +945,18 @@ def download_music_api():
         info = download_result.music_info
         file_type = (info.file_type if info and info.file_type else file_path.suffix.lstrip('.')) or 'flac'
         actual_size = file_path.stat().st_size if file_path.exists() else download_result.file_size
-        api_service.logger.info(f"下载完成: {filename}")
+        api_service.logger.info(
+            f"下载完成（{download_mode}{' / 跳过已存在' if download_result.skipped else ''}）: {filename}"
+        )
 
-        # 根据返回格式返回结果
-        if return_format == 'json':
+        # 根据下载模式返回结果
+        if download_mode == 'remote':
+            root_dir = api_service._ensure_downloads_root()
+            try:
+                saved_rel = file_path.resolve().relative_to(root_dir).as_posix()
+            except ValueError:
+                saved_rel = filename
+            display_path = api_service._format_remote_display(saved_rel)
             response_data = {
                 'music_id': music_id,
                 'name': info.name if info else file_path.stem,
@@ -668,11 +967,17 @@ def download_music_api():
                 'file_type': file_type,
                 'file_size': actual_size,
                 'file_size_formatted': api_service._format_file_size(actual_size),
-                'file_path': str(file_path.absolute()),
+                'file_path': display_path,
                 'filename': filename,
                 'duration': info.duration if info else 0,
+                'download_mode': 'remote',
+                'remote_dir': clean_rel_dir,
+                'saved_path': saved_rel,
+                'display_path': display_path,
+                'skipped': download_result.skipped,
             }
-            return APIResponse.success(response_data, "下载完成")
+            msg = "文件已存在，已跳过下载" if download_result.skipped else "已保存到远端目录"
+            return APIResponse.success(response_data, msg)
         else:
             if not file_path.exists():
                 if temp_dir:
@@ -712,7 +1017,7 @@ def download_music_api():
                     shutil.rmtree(temp_dir, ignore_errors=True)
                 api_service.logger.error(f"发送文件失败: {e}")
                 return APIResponse.error(f"文件发送失败: {str(e)}", 500)
-            
+
     except Exception as e:
         if temp_dir:
             shutil.rmtree(temp_dir, ignore_errors=True)
@@ -829,7 +1134,8 @@ def api_info():
                 '/search': 'GET/POST - 搜索音乐',
                 '/playlist': 'GET/POST - 获取歌单详情',
                 '/album': 'GET/POST - 获取专辑详情',
-                '/download': 'GET/POST - 下载音乐',
+                '/download': 'GET(仅本地)/POST - 下载音乐（支持本地/远端）',
+                '/remote/dirs': 'GET/POST - 浏览或新建远端下载目录',
                 '/qr/status': 'GET - 查询登录状态',
                 '/qr/create': 'GET/POST - 生成登录二维码',
                 '/qr/check': 'GET/POST - 轮询二维码登录状态',
@@ -842,16 +1148,17 @@ def api_info():
                 'port': config.port,
                 'hot_reload': config.hot_reload,
                 'default_quality': config.default_quality,
-                'cookie_file': config.cookie_file,
+                'cookie_file': api_service._cookie_file_display(),
                 'backup_cookie': config.backup_cookie,
-                'downloads_dir': str(api_service.downloads_path.absolute()),
-                'max_file_size': f"{config.max_file_size // (1024*1024)}MB",
+                'downloads_dir': api_service._remote_root_display(),
+                'remote_max_dir_depth': config.remote_max_dir_depth,
+                'max_file_size': f"{config.max_file_size // (1024*1024)}MB" if config.max_file_size > 0 else 'unlimited',
                 'request_timeout': f"{config.request_timeout}s"
             }
         }
-        
+
         return APIResponse.success(info, "API信息获取成功")
-        
+
     except Exception as e:
         api_service.logger.error(f"获取API信息异常: {e}")
         return APIResponse.error(f"获取API信息失败: {str(e)}", 500)
@@ -878,7 +1185,8 @@ def start_api_server():
             print(f"  ├─ POST /search        - 搜索音乐")
             print(f"  ├─ POST /playlist      - 获取歌单详情")
             print(f"  ├─ POST /album         - 获取专辑详情")
-            print(f"  ├─ POST /download      - 下载音乐")
+            print(f"  ├─ POST /download      - 下载音乐（支持本地/远端）")
+            print(f"  ├─ GET  /remote/dirs   - 浏览远端目录（POST 新建目录）")
             print(f"  ├─ GET  /qr/status     - 查询登录状态")
             print(f"  ├─ POST /qr/create     - 生成登录二维码")
             print(f"  ├─ GET  /qr/check      - 轮询二维码登录状态")
@@ -903,7 +1211,7 @@ def start_api_server():
             extra_files=extra_files,
             threaded=True
         )
-        
+
     except KeyboardInterrupt:
         print("\n\n👋 服务已停止")
     except Exception as e:
@@ -914,4 +1222,3 @@ def start_api_server():
 
 if __name__ == '__main__':
     start_api_server()
-

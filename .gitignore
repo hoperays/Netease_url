@@ -11,6 +11,5 @@ __pycache__
 cookie.txt
 
 data
-downloads
 *.bak
 *.log

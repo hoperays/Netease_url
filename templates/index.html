@@ -200,6 +200,54 @@
             margin-bottom: 8px;
             border: 2px solid #007bff;
         }
+        /* 本地/远端下载选项与远端目录浏览弹窗 */
+        #download-mode-group .btn,
+        #remote-dir-panel .btn,
+        #remoteDirModal .btn {
+            margin-top: 0;
+        }
+        .remote-dir-panel {
+            background-color: #f8fafe;
+            border: 1px solid #dbe6f6;
+            border-radius: 8px;
+            padding: 12px 14px;
+        }
+        #remote-dir-display {
+            cursor: pointer;
+        }
+        .remote-breadcrumb-wrap {
+            background-color: #f8f9fa;
+            border: 1px solid #e9ecef;
+            border-radius: 6px;
+            padding: 6px 10px;
+            min-height: 36px;
+        }
+        .remote-breadcrumb-wrap .breadcrumb {
+            margin-bottom: 0;
+            font-size: 0.9rem;
+        }
+        .remote-breadcrumb-wrap .breadcrumb-item a {
+            text-decoration: none;
+        }
+        .remote-dir-scroll {
+            max-height: 300px;
+            overflow-y: auto;
+            border: 1px solid #dee2e6;
+            border-radius: 6px;
+            background-color: #ffffff;
+        }
+        .remote-dir-item {
+            cursor: pointer;
+            transition: background-color 0.12s ease;
+        }
+        .remote-dir-item:hover {
+            background-color: #f1f6ff;
+        }
+        .remote-file-item {
+            font-size: 0.875rem;
+            color: #495057;
+            background-color: #fcfcfd;
+        }
     </style>
 </head>
 <body>
@@ -318,17 +366,44 @@
                                 <option value="vivid"{% if default_quality == 'vivid' %} selected{% endif %}>臻音全景声</option>
                             </select>
                         </div>
+                        <div class="mb-3">
+                            <label class="form-label d-block">下载方式</label>
+                            <div id="download-mode-group" class="btn-group w-100" role="group" aria-label="下载方式">
+                                <input type="radio" class="btn-check" name="download_mode" id="download-mode-local" value="local" autocomplete="off" checked>
+                                <label class="btn btn-outline-primary" for="download-mode-local">本地下载（浏览器保存）</label>
+                                <input type="radio" class="btn-check" name="download_mode" id="download-mode-remote" value="remote" autocomplete="off">
+                                <label class="btn btn-outline-primary" for="download-mode-remote">远端下载（保存到服务端）</label>
+                            </div>
+                        </div>
+                        <div id="remote-dir-panel" class="remote-dir-panel mb-3 d-none">
+                            <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+                                <label for="remote-dir-display" class="form-label mb-0 fw-semibold">远端保存目录</label>
+                                <span class="small text-muted">根目录：<code>{{ downloads_dir or 'data/music' }}</code></span>
+                            </div>
+                            <div class="input-group">
+                                <input type="text" id="remote-dir-display" class="form-control bg-white" readonly value="{{ downloads_dir or 'data/music' }}">
+                                <button type="button" id="open-remote-dir-btn" class="btn btn-outline-primary">浏览 / 新建目录</button>
+                            </div>
+                            <input type="hidden" id="remote-dir-value" value="">
+                            <div class="form-check mt-2">
+                                <input class="form-check-input" type="checkbox" id="remote-overwrite">
+                                <label class="form-check-label small text-muted" for="remote-overwrite">
+                                    远端已存在同名文件时覆盖（默认跳过，避免重复下载）
+                                </label>
+                            </div>
+                        </div>
                         <div class="text-center">
-                            <button type="button" id="download-btn" class="btn btn-success w-50">下载音乐</button>
+                            <button type="button" id="download-btn" class="btn btn-success w-50">本地下载</button>
                         </div>
                         <div id="download-progress" class="mt-3 d-none">
                             <div class="progress">
                                 <div class="progress-bar progress-bar-striped progress-bar-animated" role="progressbar" style="width: 100%"></div>
                             </div>
                             <div class="text-center mt-2">
-                                <small class="text-muted">正在下载并写入元信息...</small>
+                                <small id="download-progress-text" class="text-muted">正在下载并写入元信息...</small>
                             </div>
                         </div>
+                        <div id="download-result" class="mt-3 d-none"></div>
                     </div>
                 </form>
             </div>
@@ -426,6 +501,49 @@
                 <div class="modal-footer justify-content-between">
                     <button type="button" id="refresh-qr-btn" class="btn btn-sm btn-outline-primary">刷新二维码</button>
                     <button type="button" class="btn btn-sm btn-secondary" data-bs-dismiss="modal">关闭</button>
+                </div>
+            </div>
+        </div>
+    </div>
+    <!-- Modal for remote directory browser -->
+    <div class="modal fade" id="remoteDirModal" tabindex="-1" aria-labelledby="remoteDirModalLabel" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered modal-lg">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title" id="remoteDirModalLabel">选择远端保存目录</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                </div>
+                <div class="modal-body">
+                    <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+                        <nav aria-label="breadcrumb" class="remote-breadcrumb-wrap flex-grow-1">
+                            <ol id="remote-dir-breadcrumb" class="breadcrumb"></ol>
+                        </nav>
+                        <div class="d-flex align-items-center gap-2">
+                            <button type="button" id="remote-dir-up-btn" class="btn btn-sm btn-outline-secondary" disabled>上级目录</button>
+                            <button type="button" id="remote-dir-refresh-btn" class="btn btn-sm btn-outline-secondary">刷新</button>
+                        </div>
+                    </div>
+                    <div class="input-group input-group-sm mb-2">
+                        <input type="text" id="new-remote-dir-name" class="form-control" maxlength="100" placeholder="在当前目录下新建目录，例如：周杰伦">
+                        <button type="button" id="create-remote-dir-btn" class="btn btn-outline-primary">新建目录</button>
+                    </div>
+                    <div id="remote-dir-msg" class="small mb-2 d-none"></div>
+                    <div id="remote-dir-list-container" class="remote-dir-scroll">
+                        <div id="remote-dir-loading" class="text-center py-4 text-muted d-none">
+                            <div class="spinner-border spinner-border-sm text-primary me-1" role="status"></div>
+                            <span>正在加载目录...</span>
+                        </div>
+                        <ul id="remote-dir-list" class="list-group list-group-flush"></ul>
+                    </div>
+                </div>
+                <div class="modal-footer justify-content-between flex-wrap gap-2">
+                    <div class="small text-muted text-truncate" style="max-width: 65%;">
+                        当前目录：<code id="remote-modal-current-path">{{ downloads_dir or 'data/music' }}</code>
+                    </div>
+                    <div class="d-flex align-items-center gap-2">
+                        <button type="button" class="btn btn-sm btn-secondary" data-bs-dismiss="modal">取消</button>
+                        <button type="button" id="confirm-remote-dir-btn" class="btn btn-sm btn-primary">选择当前目录</button>
+                    </div>
                 </div>
             </div>
         </div>
@@ -838,15 +956,15 @@
                     return '';
                 }
             }
-    
+
             function checkValidLink(link) {
-                if (link.indexOf("http") === -1 || 
+                if (link.indexOf("http") === -1 ||
                     (link.indexOf("music.163.com") === -1 && link.indexOf("163cn.tv") === -1)) {
                     return false;
                 }
                 return true;
             }
-    
+
             function extractAndCheckId(text) {
                 var link = extractLinks(text);
                 if (checkValidLink(link)) {
@@ -1234,41 +1352,441 @@
                 }, 'json');
             });
 
-            // 音乐下载功能
+            // ============ 本地 / 远端下载与远端目录浏览 ============
+            const remoteRootDisplay = {{ (downloads_dir or 'data/music') | tojson }};
+            const STORAGE_DOWNLOAD_MODE = 'netease_download_mode';
+            const STORAGE_REMOTE_DIR = 'netease_remote_dir';
+            const remoteDirModalEl = document.getElementById('remoteDirModal');
+            const remoteDirModal = remoteDirModalEl ? new bootstrap.Modal(remoteDirModalEl) : null;
+            let currentBrowsePath = '';
+            let currentParentPath = null;
+            let remoteDirReqSeq = 0;
+            let canCreateInCurrentDir = true;
+
+            function readStorage(key, fallback) {
+                try {
+                    const val = window.localStorage.getItem(key);
+                    return val !== null ? val : fallback;
+                } catch (e) {
+                    return fallback;
+                }
+            }
+
+            function writeStorage(key, val) {
+                try {
+                    window.localStorage.setItem(key, val);
+                } catch (e) {
+                    // 忽略隐私模式等存储限制
+                }
+            }
+
+            function formatRemoteDisplayPath(relPath) {
+                return relPath ? `${remoteRootDisplay}/${relPath}` : remoteRootDisplay;
+            }
+
+            function getDownloadMode() {
+                return $('input[name="download_mode"]:checked').val() === 'remote' ? 'remote' : 'local';
+            }
+
+            function updateDownloadButtonLabel() {
+                if ($('#download-btn').prop('disabled')) {
+                    return;
+                }
+                const mode = getDownloadMode();
+                $('#download-btn').text(mode === 'remote' ? '保存到远端' : '本地下载');
+            }
+
+            function clearDownloadResult() {
+                $('#download-result').addClass('d-none').empty();
+            }
+
+            function showDownloadResult(level, htmlContent) {
+                const clsMap = {
+                    success: 'alert-success',
+                    info: 'alert-info',
+                    warning: 'alert-warning',
+                    danger: 'alert-danger'
+                };
+                const alertCls = clsMap[level] || 'alert-info';
+                $('#download-result')
+                    .removeClass('d-none')
+                    .html(`<div class="alert ${alertCls} mb-0" role="alert">${htmlContent}</div>`);
+            }
+
+            function setDownloadMode(mode) {
+                const normalized = mode === 'remote' ? 'remote' : 'local';
+                $(`input[name="download_mode"][value="${normalized}"]`).prop('checked', true);
+                $('#remote-dir-panel').toggleClass('d-none', normalized !== 'remote');
+                updateDownloadButtonLabel();
+                clearDownloadResult();
+                writeStorage(STORAGE_DOWNLOAD_MODE, normalized);
+            }
+
+            function setSelectedRemoteDir(relPath) {
+                const normalized = (relPath || '').replace(/^\/+|\/+$/g, '');
+                $('#remote-dir-value').val(normalized);
+                $('#remote-dir-display').val(formatRemoteDisplayPath(normalized));
+                writeStorage(STORAGE_REMOTE_DIR, normalized);
+            }
+
+            function showRemoteDirMessage(text, level) {
+                const $msg = $('#remote-dir-msg');
+                if (!text) {
+                    $msg.addClass('d-none').text('');
+                    return;
+                }
+                const clsMap = {
+                    success: 'text-success',
+                    danger: 'text-danger',
+                    warning: 'text-warning',
+                    info: 'text-primary'
+                };
+                $msg.removeClass('d-none text-success text-danger text-warning text-primary')
+                    .addClass(clsMap[level] || 'text-muted')
+                    .text(text);
+            }
+
+            function renderRemoteBreadcrumbs(breadcrumbs) {
+                const $ol = $('#remote-dir-breadcrumb');
+                $ol.empty();
+                const items = Array.isArray(breadcrumbs) ? breadcrumbs : [];
+                items.forEach(function(item, idx) {
+                    const isLast = idx === items.length - 1;
+                    const safeName = escapeHtml(item.name);
+                    if (isLast) {
+                        $ol.append(`<li class="breadcrumb-item active" aria-current="page">${safeName}</li>`);
+                    } else {
+                        const safePath = escapeHtml(item.path || '');
+                        $ol.append(`<li class="breadcrumb-item"><a href="#" class="remote-breadcrumb-link" data-path="${safePath}">${safeName}</a></li>`);
+                    }
+                });
+            }
+
+            function renderRemoteDirContent(data) {
+                currentBrowsePath = data.current_path || '';
+                currentParentPath = data.parent_path !== undefined ? data.parent_path : null;
+                canCreateInCurrentDir = data.can_create_dir !== false;
+
+                renderRemoteBreadcrumbs(data.breadcrumbs);
+                $('#remote-dir-up-btn').prop('disabled', currentParentPath === null);
+                $('#remote-modal-current-path').text(data.display_path || formatRemoteDisplayPath(currentBrowsePath));
+
+                const $newDirInput = $('#new-remote-dir-name');
+                const $newDirBtn = $('#create-remote-dir-btn');
+                $newDirInput.prop('disabled', !canCreateInCurrentDir);
+                $newDirBtn.prop('disabled', !canCreateInCurrentDir);
+                if (canCreateInCurrentDir) {
+                    $newDirInput.attr('placeholder', '在当前目录下新建目录，例如：周杰伦');
+                } else {
+                    const maxDepthText = typeof data.max_depth === 'number' ? `${data.max_depth} 层` : '上限';
+                    $newDirInput.val('').attr('placeholder', `已达到最大目录嵌套深度（${maxDepthText}），不可继续新建`);
+                }
+
+                const $list = $('#remote-dir-list');
+                $list.empty();
+
+                const dirs = Array.isArray(data.directories) ? data.directories : [];
+                const files = Array.isArray(data.files) ? data.files : [];
+
+                if (dirs.length === 0) {
+                    const emptyHint = canCreateInCurrentDir
+                        ? '当前目录下暂无子目录，可在上方新建目录或直接选择当前目录'
+                        : '当前目录下暂无子目录，可直接选择当前目录';
+                    $list.append(`<li class="list-group-item text-muted small text-center py-3">${emptyHint}</li>`);
+                } else {
+                    dirs.forEach(function(dir) {
+                        const safeName = escapeHtml(dir.name);
+                        const safePath = escapeHtml(dir.path);
+                        const metaParts = [];
+                        if (dir.dir_count > 0) metaParts.push(`${dir.dir_count} 个子目录`);
+                        if (dir.file_count > 0) metaParts.push(`${dir.file_count} 个文件`);
+                        const metaText = metaParts.length ? metaParts.join(' · ') : '空目录';
+
+                        $list.append(`
+                            <li class="list-group-item d-flex justify-content-between align-items-center remote-dir-item" data-path="${safePath}">
+                                <div class="d-flex align-items-center me-2" style="min-width:0;">
+                                    <span class="me-2" aria-hidden="true">📁</span>
+                                    <div class="text-truncate">
+                                        <span class="fw-semibold">${safeName}</span>
+                                        <span class="small text-muted ms-2">${metaText}</span>
+                                    </div>
+                                </div>
+                                <div class="d-flex align-items-center gap-2 flex-shrink-0">
+                                    <button type="button" class="btn btn-sm btn-outline-success pick-remote-dir-btn" data-path="${safePath}">选择</button>
+                                </div>
+                            </li>
+                        `);
+                    });
+                }
+
+                if (files.length > 0) {
+                    $list.append(`<li class="list-group-item bg-light py-1 px-3 small text-muted fw-semibold">当前目录已有文件（${files.length}）</li>`);
+                    files.forEach(function(file) {
+                        const safeFile = escapeHtml(file.name);
+                        const safeSize = escapeHtml(file.size_formatted || '');
+                        $list.append(`
+                            <li class="list-group-item d-flex justify-content-between align-items-center py-2 remote-file-item">
+                                <span class="text-truncate me-2" title="${safeFile}">🎵 ${safeFile}</span>
+                                <span class="badge bg-light text-secondary border flex-shrink-0">${safeSize}</span>
+                            </li>
+                        `);
+                    });
+                }
+            }
+
+            function loadRemoteDir(relPath, options) {
+                const opts = options || {};
+                const targetPath = relPath || '';
+                const reqSeq = ++remoteDirReqSeq;
+                if (!opts.keepMessage) {
+                    showRemoteDirMessage('', 'info');
+                }
+                $('#remote-dir-loading').removeClass('d-none');
+                $('#remote-dir-list').empty();
+
+                $.ajax({
+                    url: '/remote/dirs',
+                    method: 'GET',
+                    data: { path: targetPath },
+                    cache: false,
+                    dataType: 'json',
+                    success: function(res) {
+                        if (reqSeq !== remoteDirReqSeq) {
+                            return;
+                        }
+                        $('#remote-dir-loading').addClass('d-none');
+                        if (res && res.success && res.data) {
+                            renderRemoteDirContent(res.data);
+                        } else {
+                            showRemoteDirMessage((res && res.message) || '加载目录失败', 'danger');
+                        }
+                    },
+                    error: function(xhr) {
+                        if (reqSeq !== remoteDirReqSeq) {
+                            return;
+                        }
+                        $('#remote-dir-loading').addClass('d-none');
+                        const errMsg = (xhr.responseJSON && xhr.responseJSON.message) || '加载目录失败，请重试';
+                        if ((xhr.status === 404 || xhr.status === 400) && targetPath && opts.fallbackToRoot) {
+                            setSelectedRemoteDir('');
+                            loadRemoteDir('', { keepMessage: true });
+                            showRemoteDirMessage('上次选择的目录已不可用，已自动定位到根目录', 'warning');
+                            return;
+                        }
+                        showRemoteDirMessage(errMsg, 'danger');
+                    }
+                });
+            }
+
+            function createRemoteDir() {
+                if (!canCreateInCurrentDir) {
+                    return;
+                }
+                const $input = $('#new-remote-dir-name');
+                const folderName = $input.val().trim();
+                if (!folderName) {
+                    showRemoteDirMessage('请输入新目录名称', 'warning');
+                    $input.focus();
+                    return;
+                }
+
+                const $btn = $('#create-remote-dir-btn');
+                $btn.prop('disabled', true).text('创建中...');
+                showRemoteDirMessage('', 'info');
+
+                $.ajax({
+                    url: '/remote/dirs',
+                    method: 'POST',
+                    contentType: 'application/json',
+                    data: JSON.stringify({
+                        parent_path: currentBrowsePath,
+                        name: folderName
+                    }),
+                    dataType: 'json',
+                    success: function(res) {
+                        if (res && res.success && res.data) {
+                            $input.val('');
+                            showRemoteDirMessage(`✅ 已创建并进入目录「${res.data.name}」，点击右下角「选择当前目录」即可保存至此`, 'success');
+                            loadRemoteDir(res.data.path, { keepMessage: true });
+                        } else {
+                            showRemoteDirMessage((res && res.message) || '创建目录失败', 'danger');
+                        }
+                    },
+                    error: function(xhr) {
+                        const errMsg = (xhr.responseJSON && xhr.responseJSON.message) || '创建目录失败，请重试';
+                        showRemoteDirMessage(errMsg, 'danger');
+                    },
+                    complete: function() {
+                        $btn.prop('disabled', !canCreateInCurrentDir).text('新建目录');
+                    }
+                });
+            }
+
+            // 初始化下载方式与远端目录偏好
+            setSelectedRemoteDir(readStorage(STORAGE_REMOTE_DIR, ''));
+            setDownloadMode(readStorage(STORAGE_DOWNLOAD_MODE, 'local'));
+
+            $('input[name="download_mode"]').on('change', function() {
+                setDownloadMode($(this).val());
+            });
+
+            $('#open-remote-dir-btn, #remote-dir-display').on('click', function() {
+                const selectedPath = $('#remote-dir-value').val() || '';
+                if (remoteDirModal) {
+                    remoteDirModal.show();
+                }
+                $('#new-remote-dir-name').val('');
+                loadRemoteDir(selectedPath, { fallbackToRoot: true });
+            });
+
+            $('#remote-dir-up-btn').on('click', function() {
+                if (currentParentPath !== null) {
+                    loadRemoteDir(currentParentPath);
+                }
+            });
+
+            $('#remote-dir-refresh-btn').on('click', function() {
+                loadRemoteDir(currentBrowsePath);
+            });
+
+            $(document).on('click', '.remote-breadcrumb-link', function(e) {
+                e.preventDefault();
+                loadRemoteDir($(this).attr('data-path') || '');
+            });
+
+            $(document).on('click', '.remote-dir-item', function() {
+                loadRemoteDir($(this).attr('data-path') || '');
+            });
+
+            $(document).on('click', '.pick-remote-dir-btn', function(e) {
+                e.stopPropagation();
+                setSelectedRemoteDir($(this).attr('data-path') || '');
+                if (remoteDirModal) {
+                    remoteDirModal.hide();
+                }
+            });
+
+            $('#confirm-remote-dir-btn').on('click', function() {
+                setSelectedRemoteDir(currentBrowsePath);
+                if (remoteDirModal) {
+                    remoteDirModal.hide();
+                }
+            });
+
+            $('#create-remote-dir-btn').on('click', function() {
+                createRemoteDir();
+            });
+
+            $('#new-remote-dir-name').on('keydown', function(e) {
+                if (e.key !== 'Enter') {
+                    return;
+                }
+                if (e.originalEvent && (e.originalEvent.isComposing || e.originalEvent.keyCode === 229)) {
+                    return;
+                }
+                e.preventDefault();
+                createRemoteDir();
+            });
+
+            // 音乐下载功能（支持本地浏览器下载与远端服务端保存）
             $('#download-btn').on('click', function() {
                 const musicId = $('#download_id').val().trim();
                 const quality = $('#download_quality').val();
-                
+                const downloadMode = getDownloadMode();
+
                 if (!musicId) {
                     alert('请输入音乐ID或URL');
                     return;
                 }
-                
+
                 // 提取ID（支持URL格式）
                 let processedId = musicId;
                 const idMatch = musicId.match(/song\?id=(\d+)/);
                 if (idMatch) {
                     processedId = idMatch[1];
                 }
-                
-                // 显示进度条
+
+                clearDownloadResult();
+                $('#download-progress-text').text(
+                    downloadMode === 'remote'
+                        ? '正在下载并写入元信息，即将保存到远端目录...'
+                        : '正在下载并写入元信息，完成后将通过浏览器保存...'
+                );
                 $('#download-progress').removeClass('d-none');
-                $('#download-btn').prop('disabled', true).text('下载中...');
-                
-                // 使用XMLHttpRequest来处理下载并获取响应头
+                $('#download-btn').prop('disabled', true).text(downloadMode === 'remote' ? '保存中...' : '下载中...');
+
+                function resetDownloadBtn() {
+                    $('#download-progress').addClass('d-none');
+                    $('#download-btn').prop('disabled', false);
+                    updateDownloadButtonLabel();
+                }
+
+                if (downloadMode === 'remote') {
+                    const remoteDir = $('#remote-dir-value').val() || '';
+                    const overwrite = $('#remote-overwrite').is(':checked');
+
+                    $.ajax({
+                        url: '/Download',
+                        method: 'POST',
+                        contentType: 'application/json',
+                        data: JSON.stringify({
+                            id: processedId,
+                            quality: quality,
+                            download_mode: 'remote',
+                            remote_dir: remoteDir,
+                            overwrite: overwrite
+                        }),
+                        dataType: 'json',
+                        success: function(res) {
+                            if (res && res.success && res.data) {
+                                const info = res.data;
+                                const isSkipped = Boolean(info.skipped);
+                                const titleLine = isSkipped
+                                    ? '<strong>ℹ️ 远端已存在同名文件，已跳过下载</strong>'
+                                    : '<strong>✅ 已保存到远端目录</strong>';
+                                const displayPath = escapeHtml(info.display_path || info.filename || '');
+                                const songTitle = escapeHtml(info.name || info.filename || '');
+                                const artistText = escapeHtml(info.artist || '');
+                                const metaLine = [
+                                    artistText ? `${artistText} - ${songTitle}` : songTitle,
+                                    escapeHtml(info.quality_name || info.quality || ''),
+                                    escapeHtml(info.file_size_formatted || '')
+                                ].filter(Boolean).join(' · ');
+
+                                showDownloadResult(
+                                    isSkipped ? 'info' : 'success',
+                                    `${titleLine}<div class="small mt-1">${metaLine}</div><div class="small mt-1">保存路径：<code>${displayPath}</code></div>`
+                                );
+                            } else {
+                                const errMsg = escapeHtml((res && res.message) || '远端保存失败，请重试');
+                                showDownloadResult('danger', `❌ ${errMsg}`);
+                            }
+                        },
+                        error: function(xhr) {
+                            const errMsg = escapeHtml(
+                                (xhr.responseJSON && xhr.responseJSON.message) || '远端保存失败，请重试'
+                            );
+                            showDownloadResult('danger', `❌ ${errMsg}`);
+                        },
+                        complete: function() {
+                            resetDownloadBtn();
+                        }
+                    });
+                    return;
+                }
+
+                // 本地下载：使用 XMLHttpRequest 接收文件流并触发浏览器保存
                 const xhr = new XMLHttpRequest();
                 xhr.open('POST', '/Download', true);
                 xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
                 xhr.responseType = 'blob';
-                
+
                 xhr.onload = function() {
                     if (xhr.status === 200) {
-                        // 获取自定义响应头
                         const downloadMessage = xhr.getResponseHeader('X-Download-Message');
                         const encodedFilename = xhr.getResponseHeader('X-Download-Filename');
                         const filename = encodedFilename ? decodeURIComponent(encodedFilename) : 'music.flac';
-                        
-                        // 创建下载链接
+
                         const blob = xhr.response;
                         const url = window.URL.createObjectURL(blob);
                         const a = document.createElement('a');
@@ -1278,30 +1796,48 @@
                         a.click();
                         document.body.removeChild(a);
                         window.URL.revokeObjectURL(url);
-                        
-                        // 显示完成提示
-                        alert('✅ 音乐文件下载完成！');
+
+                        showDownloadResult(
+                            'success',
+                            `<strong>✅ 本地下载完成</strong><div class="small mt-1">文件名：<code>${escapeHtml(filename)}</code></div>`
+                        );
                         console.log(`下载完成: ${filename}`);
                         if (downloadMessage) {
                             console.log(`服务器消息: ${downloadMessage}`);
                         }
+                        resetDownloadBtn();
                     } else {
-                        alert('下载失败，请重试');
+                        const fallbackMsg = '下载失败，请重试';
+                        if (xhr.response && typeof xhr.response.text === 'function') {
+                            xhr.response.text().then(function(text) {
+                                let errMsg = fallbackMsg;
+                                try {
+                                    const parsed = JSON.parse(text);
+                                    if (parsed && parsed.message) {
+                                        errMsg = parsed.message;
+                                    }
+                                } catch (e) {
+                                    // 非 JSON 响应则使用默认提示
+                                }
+                                showDownloadResult('danger', `❌ ${escapeHtml(errMsg)}`);
+                            }).catch(function() {
+                                showDownloadResult('danger', `❌ ${fallbackMsg}`);
+                            }).finally(function() {
+                                resetDownloadBtn();
+                            });
+                        } else {
+                            showDownloadResult('danger', `❌ ${fallbackMsg}`);
+                            resetDownloadBtn();
+                        }
                     }
-                    
-                    // 重置按钮状态
-                    $('#download-progress').addClass('d-none');
-                    $('#download-btn').prop('disabled', false).text('下载音乐');
                 };
-                
+
                 xhr.onerror = function() {
-                    alert('下载出错，请重试');
-                    $('#download-progress').addClass('d-none');
-                    $('#download-btn').prop('disabled', false).text('下载音乐');
+                    showDownloadResult('danger', '❌ 下载出错，请检查网络连接后重试');
+                    resetDownloadBtn();
                 };
-                
-                // 发送请求
-                const formData = `id=${encodeURIComponent(processedId)}&quality=${encodeURIComponent(quality)}`;
+
+                const formData = `id=${encodeURIComponent(processedId)}&quality=${encodeURIComponent(quality)}&download_mode=local`;
                 xhr.send(formData);
             });
 
@@ -1312,14 +1848,15 @@
                 const songArtists = $(this).data('artists') || '';
                 const songLabel = songArtists ? `${songArtists} - ${songName}` : songName;
                 const fromMode = currentMode;
-                
+
                 if (!musicId) {
                     alert('无法获取音乐ID');
                     return;
                 }
-                
+
                 // 填充下载ID并跳转到下载功能区域
                 $('#download_id').val(musicId);
+                clearDownloadResult();
                 switchMode('download', {
                     pushHistory: true,
                     fromMode: fromMode,
@@ -1333,4 +1870,3 @@
     </script>
 </body>
 </html>
-

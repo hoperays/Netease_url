@@ -96,10 +96,21 @@ class DownloadResult:
     file_size: int = 0
     error_message: str = ""
     music_info: Optional[MusicInfo] = None
+    skipped: bool = False
 
 
 class DownloadException(Exception):
     """下载异常类"""
+    pass
+
+
+class FileSizeLimitExceeded(DownloadException):
+    """文件大小超过配置上限异常"""
+    pass
+
+
+class InsufficientDiskSpaceError(DownloadException):
+    """磁盘可用空间不足异常"""
     pass
 
 
@@ -135,16 +146,17 @@ class MusicDownloader:
     """网易云音乐下载器
 
     用法:
-        downloader = MusicDownloader(download_dir="downloads")
+        downloader = MusicDownloader(download_dir="data/music")
         result = downloader.download_music_file(music_id, quality="lossless")
     """
 
     def __init__(
         self,
-        download_dir: str = "downloads",
+        download_dir: str = "data/music",
         max_concurrent: int = 3,
         ffmpeg_path: Optional[str] = None,
         cookie_file: str = DEFAULT_COOKIE_FILE,
+        max_file_size: int = 500 * 1024 * 1024,
     ):
         """
         Args:
@@ -152,10 +164,12 @@ class MusicDownloader:
             max_concurrent: 最大并发下载数
             ffmpeg_path: ffmpeg 可执行文件路径，为 None 时启动时检测一次
             cookie_file: Cookie 文件路径
+            max_file_size: 单文件最大字节数上限（<= 0 表示不限制，默认 500MB）
         """
         self.download_dir = Path(download_dir)
         self.max_concurrent = max_concurrent
         self.cookie_file = cookie_file
+        self.max_file_size = int(max_file_size or 0)
 
         self.api = NeteaseAPI()
 
@@ -165,6 +179,58 @@ class MusicDownloader:
             print("警告: 未检测到 ffmpeg，写入元数据功能将不可用")
 
     # ----------- 工具方法 -----------
+
+    @staticmethod
+    def _format_bytes_brief(size_bytes: int) -> str:
+        """简要格式化字节数为人类可读文本"""
+        if size_bytes >= 1024 * 1024 * 1024:
+            return f"{size_bytes / (1024 * 1024 * 1024):.2f}GB"
+        if size_bytes >= 1024 * 1024:
+            return f"{size_bytes / (1024 * 1024):.0f}MB"
+        if size_bytes >= 1024:
+            return f"{size_bytes / 1024:.0f}KB"
+        return f"{size_bytes}B"
+
+    def _check_file_size_limit(self, size_bytes: int) -> None:
+        """校验文件字节数是否超过配置上限"""
+        if self.max_file_size > 0 and size_bytes > self.max_file_size:
+            raise FileSizeLimitExceeded(
+                f"文件大小超过上限（最大允许 {self._format_bytes_brief(self.max_file_size)}）"
+            )
+
+    def _check_disk_space(self, target_dir: Path, expected_size: int = 0) -> None:
+        """校验目标目录所在分区的剩余空间
+
+        - max_file_size > 0 时：要求剩余空间 >= 2 × max_file_size（兼顾 ffmpeg 临时副本与安全水位）
+        - max_file_size == 0 时：退化为要求剩余空间 >= 2 × expected_size（已知文件大小时生效）
+        """
+        if self.max_file_size > 0:
+            required_bytes = self.max_file_size * 2
+        elif expected_size > 0:
+            required_bytes = expected_size * 2
+        else:
+            return
+
+        try:
+            free_bytes = shutil.disk_usage(target_dir).free
+        except OSError:
+            return
+
+        if free_bytes < required_bytes:
+            raise InsufficientDiskSpaceError(
+                f"磁盘可用空间不足（当前剩余 {self._format_bytes_brief(free_bytes)}，"
+                f"至少需预留 {self._format_bytes_brief(required_bytes)}）"
+            )
+
+    @staticmethod
+    def _parse_content_length(value: Optional[str]) -> int:
+        if not value:
+            return 0
+        try:
+            size = int(str(value).strip())
+            return size if size > 0 else 0
+        except (TypeError, ValueError):
+            return 0
 
     def _sanitize_filename(self, filename: str) -> str:
         """清理文件名非法字符"""
@@ -595,7 +661,13 @@ class MusicDownloader:
                     file_path=str(file_path),
                     file_size=file_path.stat().st_size,
                     music_info=music_info,
+                    skipped=True,
                 )
+
+            # 预检接口声明的文件大小与目标分区剩余空间
+            if music_info.file_size:
+                self._check_file_size_limit(music_info.file_size)
+            self._check_disk_space(file_path.parent, expected_size=music_info.file_size)
 
             # 先写入临时文件（保留原扩展名，便于 ffmpeg 正确识别格式）
             fd, tmp_name = tempfile.mkstemp(
@@ -606,13 +678,22 @@ class MusicDownloader:
             os.close(fd)
             tmp_path = Path(tmp_name)
 
-            # 流式下载
-            response = requests.get(music_info.download_url, stream=True, timeout=30)
-            response.raise_for_status()
-            with open(tmp_path, "wb") as f:
-                for chunk in response.iter_content(chunk_size=8192):
-                    if chunk:
-                        f.write(chunk)
+            # 流式下载并实时校验写入字节数上限
+            with requests.get(music_info.download_url, stream=True, timeout=30) as response:
+                response.raise_for_status()
+                content_length = self._parse_content_length(response.headers.get("Content-Length"))
+                if content_length:
+                    self._check_file_size_limit(content_length)
+                    if self.max_file_size <= 0 and content_length > music_info.file_size:
+                        self._check_disk_space(file_path.parent, expected_size=content_length)
+
+                downloaded_bytes = 0
+                with open(tmp_path, "wb") as f:
+                    for chunk in response.iter_content(chunk_size=8192):
+                        if chunk:
+                            downloaded_bytes += len(chunk)
+                            self._check_file_size_limit(downloaded_bytes)
+                            f.write(chunk)
 
             # 写入元数据（失败不影响主流程）
             self._write_metadata_with_ffmpeg(tmp_path, music_info)
@@ -662,7 +743,12 @@ class MusicDownloader:
                     file_path=str(file_path),
                     file_size=file_path.stat().st_size,
                     music_info=music_info,
+                    skipped=True,
                 )
+
+            if music_info.file_size:
+                self._check_file_size_limit(music_info.file_size)
+            self._check_disk_space(file_path.parent, expected_size=music_info.file_size)
 
             fd, tmp_name = tempfile.mkstemp(
                 prefix=".dl_",
@@ -675,8 +761,17 @@ class MusicDownloader:
             async with aiohttp.ClientSession() as session:
                 async with session.get(music_info.download_url) as resp:
                     resp.raise_for_status()
+                    content_length = self._parse_content_length(resp.headers.get("Content-Length"))
+                    if content_length:
+                        self._check_file_size_limit(content_length)
+                        if self.max_file_size <= 0 and content_length > music_info.file_size:
+                            self._check_disk_space(file_path.parent, expected_size=content_length)
+
+                    downloaded_bytes = 0
                     async with aiofiles.open(tmp_path, "wb") as f:
                         async for chunk in resp.content.iter_chunked(8192):
+                            downloaded_bytes += len(chunk)
+                            self._check_file_size_limit(downloaded_bytes)
                             await f.write(chunk)
 
             self._write_metadata_with_ffmpeg(tmp_path, music_info)
@@ -714,9 +809,24 @@ class MusicDownloader:
         """下载音乐到内存"""
         try:
             music_info = self.get_music_info(music_id, quality)
-            resp = requests.get(music_info.download_url, timeout=30)
-            resp.raise_for_status()
-            return True, BytesIO(resp.content), music_info
+            if music_info.file_size:
+                self._check_file_size_limit(music_info.file_size)
+
+            buf = BytesIO()
+            with requests.get(music_info.download_url, stream=True, timeout=30) as resp:
+                resp.raise_for_status()
+                content_length = self._parse_content_length(resp.headers.get("Content-Length"))
+                if content_length:
+                    self._check_file_size_limit(content_length)
+
+                downloaded_bytes = 0
+                for chunk in resp.iter_content(chunk_size=8192):
+                    if chunk:
+                        downloaded_bytes += len(chunk)
+                        self._check_file_size_limit(downloaded_bytes)
+                        buf.write(chunk)
+            buf.seek(0)
+            return True, buf, music_info
 
         except DownloadException:
             raise
