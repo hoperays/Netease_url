@@ -248,6 +248,16 @@
             color: #495057;
             background-color: #fcfcfd;
         }
+        .remote-dir-search-path {
+            font-size: 0.78rem;
+            color: #6c757d;
+        }
+        mark.remote-dir-highlight {
+            padding: 0 2px;
+            background-color: #fff3cd;
+            color: inherit;
+            border-radius: 3px;
+        }
     </style>
 </head>
 <body>
@@ -335,7 +345,7 @@
                             <input type="text" id="playlist_id" class="form-control" placeholder="输入歌单ID或网易云歌单链接">
                         </div>
                         <div class="text-center">
-                            <button type="button" id="playlist-btn" class="btn btn-warning w-50">解析歌单</button>
+                            <button type="button" id="playlist-btn" class="btn btn-warning w-50">解析</button>
                         </div>
                     </div>
                     <div id="album-area" style="display:none;">
@@ -344,7 +354,7 @@
                             <input type="text" id="album_id" class="form-control" placeholder="输入专辑ID或网易云专辑链接">
                         </div>
                         <div class="text-center">
-                            <button type="button" id="album-btn" class="btn btn-info w-50">解析专辑</button>
+                            <button type="button" id="album-btn" class="btn btn-info w-50">解析</button>
                         </div>
                     </div>
                     <div id="download-area" style="display:none;">
@@ -370,9 +380,9 @@
                             <label class="form-label d-block">下载方式</label>
                             <div id="download-mode-group" class="btn-group w-100" role="group" aria-label="下载方式">
                                 <input type="radio" class="btn-check" name="download_mode" id="download-mode-local" value="local" autocomplete="off" checked>
-                                <label class="btn btn-outline-primary" for="download-mode-local">本地下载（浏览器保存）</label>
+                                <label class="btn btn-outline-primary" for="download-mode-local">浏览器保存</label>
                                 <input type="radio" class="btn-check" name="download_mode" id="download-mode-remote" value="remote" autocomplete="off">
-                                <label class="btn btn-outline-primary" for="download-mode-remote">远端下载（保存到服务端）</label>
+                                <label class="btn btn-outline-primary" for="download-mode-remote">服务端保存</label>
                             </div>
                         </div>
                         <div id="remote-dir-panel" class="remote-dir-panel mb-3 d-none">
@@ -382,7 +392,7 @@
                             </div>
                             <div class="input-group">
                                 <input type="text" id="remote-dir-display" class="form-control bg-white" readonly value="{{ downloads_dir or 'data/music' }}">
-                                <button type="button" id="open-remote-dir-btn" class="btn btn-outline-primary">浏览 / 新建目录</button>
+                                <button type="button" id="open-remote-dir-btn" class="btn btn-outline-primary">浏览 / 查找 / 新建</button>
                             </div>
                             <input type="hidden" id="remote-dir-value" value="">
                             <div class="form-check mt-2">
@@ -393,7 +403,7 @@
                             </div>
                         </div>
                         <div class="text-center">
-                            <button type="button" id="download-btn" class="btn btn-success w-50">本地下载</button>
+                            <button type="button" id="download-btn" class="btn btn-success w-50">下载</button>
                         </div>
                         <div id="download-progress" class="mt-3 d-none">
                             <div class="progress">
@@ -524,14 +534,19 @@
                         </div>
                     </div>
                     <div class="input-group input-group-sm mb-2">
+                        <input type="text" id="search-remote-dir-input" class="form-control" maxlength="100" placeholder="查找目录（支持名称或路径关键字，空格分隔多词）">
+                        <button type="button" id="clear-remote-dir-search-btn" class="btn btn-outline-secondary d-none" title="清空查找">清空</button>
+                        <button type="button" id="search-remote-dir-btn" class="btn btn-outline-secondary">查找</button>
+                    </div>
+                    <div class="input-group input-group-sm mb-2">
                         <input type="text" id="new-remote-dir-name" class="form-control" maxlength="100" placeholder="在当前目录下新建目录，例如：周杰伦">
-                        <button type="button" id="create-remote-dir-btn" class="btn btn-outline-primary">新建目录</button>
+                        <button type="button" id="create-remote-dir-btn" class="btn btn-outline-primary">新建</button>
                     </div>
                     <div id="remote-dir-msg" class="small mb-2 d-none"></div>
                     <div id="remote-dir-list-container" class="remote-dir-scroll">
                         <div id="remote-dir-loading" class="text-center py-4 text-muted d-none">
                             <div class="spinner-border spinner-border-sm text-primary me-1" role="status"></div>
-                            <span>正在加载目录...</span>
+                            <span id="remote-dir-loading-text">正在加载目录...</span>
                         </div>
                         <ul id="remote-dir-list" class="list-group list-group-flush"></ul>
                     </div>
@@ -1362,6 +1377,10 @@
             let currentParentPath = null;
             let remoteDirReqSeq = 0;
             let canCreateInCurrentDir = true;
+            let lastBrowseData = null;
+            let isRemoteDirSearchActive = false;
+            let remoteDirSearchTimer = null;
+            let isRemoteDirSearchComposing = false;
 
             function readStorage(key, fallback) {
                 try {
@@ -1388,14 +1407,6 @@
                 return $('input[name="download_mode"]:checked').val() === 'remote' ? 'remote' : 'local';
             }
 
-            function updateDownloadButtonLabel() {
-                if ($('#download-btn').prop('disabled')) {
-                    return;
-                }
-                const mode = getDownloadMode();
-                $('#download-btn').text(mode === 'remote' ? '保存到远端' : '本地下载');
-            }
-
             function clearDownloadResult() {
                 $('#download-result').addClass('d-none').empty();
             }
@@ -1417,7 +1428,6 @@
                 const normalized = mode === 'remote' ? 'remote' : 'local';
                 $(`input[name="download_mode"][value="${normalized}"]`).prop('checked', true);
                 $('#remote-dir-panel').toggleClass('d-none', normalized !== 'remote');
-                updateDownloadButtonLabel();
                 clearDownloadResult();
                 writeStorage(STORAGE_DOWNLOAD_MODE, normalized);
             }
@@ -1462,6 +1472,75 @@
                 });
             }
 
+            function formatRemoteDirMeta(dir) {
+                const metaParts = [];
+                if (dir.dir_count > 0) metaParts.push(`${dir.dir_count} 个子目录`);
+                if (dir.file_count > 0) metaParts.push(`${dir.file_count} 个文件`);
+                return metaParts.length ? metaParts.join(' · ') : '空目录';
+            }
+
+            function buildSearchHighlightRegex(query) {
+                const tokens = Array.from(new Set(
+                    String(query || '').trim().replace(/\\/g, '/').split(/\s+/).filter(Boolean)
+                )).sort(function(a, b) {
+                    return b.length - a.length;
+                });
+                if (!tokens.length) {
+                    return null;
+                }
+                const pattern = tokens.map(function(token) {
+                    return token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                }).join('|');
+                return new RegExp(pattern, 'gi');
+            }
+
+            function highlightRemoteDirText(text, regex) {
+                const source = String(text || '');
+                if (!regex) {
+                    return escapeHtml(source);
+                }
+                regex.lastIndex = 0;
+                let html = '';
+                let lastIndex = 0;
+                let match;
+                while ((match = regex.exec(source)) !== null) {
+                    if (match.index > lastIndex) {
+                        html += escapeHtml(source.slice(lastIndex, match.index));
+                    }
+                    html += `<mark class="remote-dir-highlight">${escapeHtml(match[0])}</mark>`;
+                    lastIndex = regex.lastIndex;
+                }
+                if (lastIndex < source.length) {
+                    html += escapeHtml(source.slice(lastIndex));
+                }
+                return html;
+            }
+
+            function setRemoteDirLoading(text) {
+                $('#remote-dir-loading-text').text(text);
+                $('#remote-dir-loading').removeClass('d-none');
+                $('#remote-dir-list').empty();
+            }
+
+            function cancelRemoteDirSearchTimer() {
+                if (remoteDirSearchTimer) {
+                    clearTimeout(remoteDirSearchTimer);
+                    remoteDirSearchTimer = null;
+                }
+            }
+
+            function updateRemoteDirSearchClearBtn() {
+                const hasVal = ($('#search-remote-dir-input').val() || '').length > 0;
+                $('#clear-remote-dir-search-btn').toggleClass('d-none', !hasVal);
+            }
+
+            function resetRemoteDirSearchInput() {
+                cancelRemoteDirSearchTimer();
+                isRemoteDirSearchActive = false;
+                $('#search-remote-dir-input').val('');
+                updateRemoteDirSearchClearBtn();
+            }
+
             function renderRemoteDirContent(data) {
                 currentBrowsePath = data.current_path || '';
                 currentParentPath = data.parent_path !== undefined ? data.parent_path : null;
@@ -1497,10 +1576,7 @@
                     dirs.forEach(function(dir) {
                         const safeName = escapeHtml(dir.name);
                         const safePath = escapeHtml(dir.path);
-                        const metaParts = [];
-                        if (dir.dir_count > 0) metaParts.push(`${dir.dir_count} 个子目录`);
-                        if (dir.file_count > 0) metaParts.push(`${dir.file_count} 个文件`);
-                        const metaText = metaParts.length ? metaParts.join(' · ') : '空目录';
+                        const metaText = formatRemoteDirMeta(dir);
 
                         $list.append(`
                             <li class="list-group-item d-flex justify-content-between align-items-center remote-dir-item" data-path="${safePath}">
@@ -1534,15 +1610,145 @@
                 }
             }
 
+            function renderRemoteDirSearchResults(data) {
+                isRemoteDirSearchActive = true;
+                const $list = $('#remote-dir-list');
+                $list.empty();
+
+                const query = data.query || '';
+                const safeQuery = escapeHtml(query);
+                const dirs = Array.isArray(data.directories) ? data.directories : [];
+                const totalMatched = typeof data.total_matched === 'number' ? data.total_matched : dirs.length;
+
+                let summaryText = `查找「${safeQuery}」找到 ${totalMatched} 个目录`;
+                if (data.truncated) {
+                    summaryText += `，当前展示前 ${dirs.length} 项`;
+                }
+
+                $list.append(`
+                    <li class="list-group-item bg-light py-2 px-3 d-flex flex-wrap justify-content-between align-items-center gap-2 small">
+                        <span class="text-muted">${summaryText}</span>
+                        <button type="button" class="btn btn-link btn-sm p-0 text-decoration-none exit-remote-dir-search-btn">返回浏览</button>
+                    </li>
+                `);
+
+                if (dirs.length === 0) {
+                    $list.append(`
+                        <li class="list-group-item text-center py-4">
+                            <div class="text-muted small mb-2">未找到包含「${safeQuery}」的目录</div>
+                            <button type="button" class="btn btn-sm btn-outline-secondary exit-remote-dir-search-btn">返回当前目录</button>
+                        </li>
+                    `);
+                    return;
+                }
+
+                const highlightRegex = buildSearchHighlightRegex(query);
+                dirs.forEach(function(dir) {
+                    const safePath = escapeHtml(dir.path);
+                    const displayPath = dir.display_path || formatRemoteDisplayPath(dir.path);
+                    const safeDisplayPath = escapeHtml(displayPath);
+                    const highlightedName = highlightRemoteDirText(dir.name, highlightRegex);
+                    const highlightedPath = highlightRemoteDirText(displayPath, highlightRegex);
+                    const metaText = formatRemoteDirMeta(dir);
+
+                    $list.append(`
+                        <li class="list-group-item d-flex justify-content-between align-items-center remote-dir-item" data-path="${safePath}">
+                            <div class="d-flex align-items-center me-2" style="min-width:0;">
+                                <span class="me-2" aria-hidden="true">📁</span>
+                                <div class="text-truncate" style="min-width:0;">
+                                    <div class="text-truncate">
+                                        <span class="fw-semibold">${highlightedName}</span>
+                                        <span class="small text-muted ms-2">${metaText}</span>
+                                    </div>
+                                    <div class="remote-dir-search-path text-truncate" title="${safeDisplayPath}">${highlightedPath}</div>
+                                </div>
+                            </div>
+                            <div class="d-flex align-items-center gap-2 flex-shrink-0">
+                                <button type="button" class="btn btn-sm btn-outline-secondary">进入</button>
+                                <button type="button" class="btn btn-sm btn-outline-success pick-remote-dir-btn" data-path="${safePath}">选择</button>
+                            </div>
+                        </li>
+                    `);
+                });
+            }
+
+            function exitRemoteDirSearch() {
+                resetRemoteDirSearchInput();
+                remoteDirReqSeq++;
+                $('#remote-dir-loading').addClass('d-none');
+                showRemoteDirMessage('', 'info');
+                if (lastBrowseData) {
+                    renderRemoteDirContent(lastBrowseData);
+                } else {
+                    loadRemoteDir(currentBrowsePath);
+                }
+            }
+
+            function searchRemoteDirs() {
+                cancelRemoteDirSearchTimer();
+                const cleanedQuery = ($('#search-remote-dir-input').val() || '').trim();
+                if (!cleanedQuery) {
+                    exitRemoteDirSearch();
+                    return;
+                }
+
+                const reqSeq = ++remoteDirReqSeq;
+                isRemoteDirSearchActive = true;
+                showRemoteDirMessage('', 'info');
+                setRemoteDirLoading('正在查找目录...');
+
+                $.ajax({
+                    url: '/remote/dirs/search',
+                    method: 'GET',
+                    data: { q: cleanedQuery },
+                    cache: false,
+                    dataType: 'json',
+                    success: function(res) {
+                        if (reqSeq !== remoteDirReqSeq) {
+                            return;
+                        }
+                        $('#remote-dir-loading').addClass('d-none');
+                        if (res && res.success && res.data) {
+                            renderRemoteDirSearchResults(res.data);
+                        } else {
+                            showRemoteDirMessage((res && res.message) || '查找目录失败', 'danger');
+                        }
+                    },
+                    error: function(xhr) {
+                        if (reqSeq !== remoteDirReqSeq) {
+                            return;
+                        }
+                        $('#remote-dir-loading').addClass('d-none');
+                        const errMsg = (xhr.responseJSON && xhr.responseJSON.message) || '查找目录失败，请重试';
+                        showRemoteDirMessage(errMsg, 'danger');
+                    }
+                });
+            }
+
+            function scheduleRemoteDirSearch() {
+                cancelRemoteDirSearchTimer();
+                const cleaned = ($('#search-remote-dir-input').val() || '').trim();
+                if (!cleaned) {
+                    if (isRemoteDirSearchActive) {
+                        exitRemoteDirSearch();
+                    }
+                    return;
+                }
+                remoteDirSearchTimer = setTimeout(function() {
+                    remoteDirSearchTimer = null;
+                    searchRemoteDirs();
+                }, 250);
+            }
+
             function loadRemoteDir(relPath, options) {
                 const opts = options || {};
                 const targetPath = relPath || '';
+                resetRemoteDirSearchInput();
                 const reqSeq = ++remoteDirReqSeq;
                 if (!opts.keepMessage) {
                     showRemoteDirMessage('', 'info');
                 }
-                $('#remote-dir-loading').removeClass('d-none');
-                $('#remote-dir-list').empty();
+                setRemoteDirLoading('正在加载目录...');
 
                 $.ajax({
                     url: '/remote/dirs',
@@ -1556,6 +1762,7 @@
                         }
                         $('#remote-dir-loading').addClass('d-none');
                         if (res && res.success && res.data) {
+                            lastBrowseData = res.data;
                             renderRemoteDirContent(res.data);
                         } else {
                             showRemoteDirMessage((res && res.message) || '加载目录失败', 'danger');
@@ -1617,7 +1824,7 @@
                         showRemoteDirMessage(errMsg, 'danger');
                     },
                     complete: function() {
-                        $btn.prop('disabled', !canCreateInCurrentDir).text('新建目录');
+                        $btn.prop('disabled', !canCreateInCurrentDir).text('新建');
                     }
                 });
             }
@@ -1632,12 +1839,19 @@
 
             $('#open-remote-dir-btn, #remote-dir-display').on('click', function() {
                 const selectedPath = $('#remote-dir-value').val() || '';
+                lastBrowseData = null;
                 if (remoteDirModal) {
                     remoteDirModal.show();
                 }
                 $('#new-remote-dir-name').val('');
                 loadRemoteDir(selectedPath, { fallbackToRoot: true });
             });
+
+            if (remoteDirModalEl) {
+                remoteDirModalEl.addEventListener('hidden.bs.modal', function() {
+                    cancelRemoteDirSearchTimer();
+                });
+            }
 
             $('#remote-dir-up-btn').on('click', function() {
                 if (currentParentPath !== null) {
@@ -1646,7 +1860,64 @@
             });
 
             $('#remote-dir-refresh-btn').on('click', function() {
-                loadRemoteDir(currentBrowsePath);
+                if (isRemoteDirSearchActive && ($('#search-remote-dir-input').val() || '').trim()) {
+                    searchRemoteDirs();
+                } else {
+                    loadRemoteDir(currentBrowsePath);
+                }
+            });
+
+            $('#search-remote-dir-input')
+                .on('compositionstart', function() {
+                    isRemoteDirSearchComposing = true;
+                })
+                .on('compositionend', function() {
+                    isRemoteDirSearchComposing = false;
+                    updateRemoteDirSearchClearBtn();
+                    scheduleRemoteDirSearch();
+                })
+                .on('input', function() {
+                    updateRemoteDirSearchClearBtn();
+                    if (isRemoteDirSearchComposing) {
+                        return;
+                    }
+                    scheduleRemoteDirSearch();
+                })
+                .on('keydown', function(e) {
+                    if (e.key === 'Escape') {
+                        if (($(this).val() || '').length > 0 || isRemoteDirSearchActive) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            exitRemoteDirSearch();
+                        }
+                        return;
+                    }
+                    if (e.key !== 'Enter') {
+                        return;
+                    }
+                    if (e.originalEvent && (e.originalEvent.isComposing || e.originalEvent.keyCode === 229)) {
+                        return;
+                    }
+                    e.preventDefault();
+                    searchRemoteDirs();
+                });
+
+            $('#search-remote-dir-btn').on('click', function() {
+                if (!($('#search-remote-dir-input').val() || '').trim()) {
+                    showRemoteDirMessage('请输入目录名称或路径关键字', 'warning');
+                    $('#search-remote-dir-input').focus();
+                    return;
+                }
+                searchRemoteDirs();
+            });
+
+            $('#clear-remote-dir-search-btn').on('click', function() {
+                exitRemoteDirSearch();
+                $('#search-remote-dir-input').focus();
+            });
+
+            $(document).on('click', '.exit-remote-dir-search-btn', function() {
+                exitRemoteDirSearch();
             });
 
             $(document).on('click', '.remote-breadcrumb-link', function(e) {
@@ -1713,12 +1984,11 @@
                         : '正在下载并写入元信息，完成后将通过浏览器保存...'
                 );
                 $('#download-progress').removeClass('d-none');
-                $('#download-btn').prop('disabled', true).text(downloadMode === 'remote' ? '保存中...' : '下载中...');
+                $('#download-btn').prop('disabled', true).text('下载中...');
 
                 function resetDownloadBtn() {
                     $('#download-progress').addClass('d-none');
-                    $('#download-btn').prop('disabled', false);
-                    updateDownloadButtonLabel();
+                    $('#download-btn').prop('disabled', false).text('下载');
                 }
 
                 if (downloadMode === 'remote') {

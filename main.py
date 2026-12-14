@@ -17,9 +17,10 @@ import sys
 import tempfile
 import time
 import traceback
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional, Set, Tuple
 from urllib.parse import quote
 from flask import Flask, request, render_template, Response
 
@@ -329,6 +330,9 @@ class MusicAPIService:
             return {}
 
     INVALID_DIR_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+    DEFAULT_REMOTE_SEARCH_LIMIT = 100
+    MAX_REMOTE_SEARCH_LIMIT = 200
+    MAX_REMOTE_SEARCH_SCAN_DIRS = 10000
 
     def _ensure_downloads_root(self) -> Path:
         """确保远端下载根目录存在并返回规范化绝对路径"""
@@ -409,6 +413,29 @@ class MusicAPIService:
 
         return resolved, '/'.join(segments)
 
+    def _count_dir_children(self, dir_path: Path, root_dir: Path) -> Tuple[int, int]:
+        """统计目录下可见子目录与文件数量（忽略隐藏项与越界软链接）"""
+        dir_count = 0
+        file_count = 0
+        try:
+            with os.scandir(dir_path) as it:
+                for child in it:
+                    if child.name.startswith('.'):
+                        continue
+                    try:
+                        if child.is_symlink():
+                            if not Path(child.path).resolve().is_relative_to(root_dir):
+                                continue
+                        if child.is_dir():
+                            dir_count += 1
+                        elif child.is_file():
+                            file_count += 1
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        return dir_count, file_count
+
     def list_remote_dir(self, relative_path: Optional[str] = '') -> Dict[str, Any]:
         """浏览远端指定目录的子目录与文件列表"""
         root_dir = self._ensure_downloads_root()
@@ -427,23 +454,7 @@ class MusicAPIService:
                 if not resolved_entry.is_relative_to(root_dir):
                     continue
                 if entry.is_dir():
-                    child_file_count = 0
-                    child_dir_count = 0
-                    try:
-                        for child in entry.iterdir():
-                            if child.name.startswith('.'):
-                                continue
-                            try:
-                                if not child.resolve().is_relative_to(root_dir):
-                                    continue
-                            except OSError:
-                                continue
-                            if child.is_dir():
-                                child_dir_count += 1
-                            elif child.is_file():
-                                child_file_count += 1
-                    except OSError:
-                        pass
+                    child_dir_count, child_file_count = self._count_dir_children(resolved_entry, root_dir)
                     rel = f"{clean_rel}/{entry.name}" if clean_rel else entry.name
                     directories.append({
                         'name': entry.name,
@@ -492,6 +503,116 @@ class MusicAPIService:
             'current_depth': current_depth,
             'max_depth': self.config.remote_max_dir_depth,
             'can_create_dir': current_depth < self.config.remote_max_dir_depth,
+        }
+
+    def search_remote_dirs(
+        self,
+        query: Optional[str],
+        limit: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """从远端根目录递归查找子目录"""
+        cleaned_query = str(query or '').strip()
+        if not cleaned_query:
+            raise ValueError("请输入查找关键词")
+        if len(cleaned_query) > 100:
+            raise ValueError("查找关键词过长（最多 100 个字符）")
+
+        normalized_query = cleaned_query.replace('\\', '/').lower()
+        tokens = normalized_query.split()
+        effective_limit = (
+            min(limit, self.MAX_REMOTE_SEARCH_LIMIT)
+            if limit and limit > 0
+            else self.DEFAULT_REMOTE_SEARCH_LIMIT
+        )
+
+        root_dir = self._ensure_downloads_root()
+        max_depth = self.config.remote_max_dir_depth
+
+        # BFS 遍历子目录，防越界软链接与循环软链接，严格限制深度与扫描上限
+        visited_real_paths: Set[Path] = {root_dir}
+        queue: deque = deque([(root_dir, '', 0)])
+        matches: List[Tuple[Tuple[int, int, str], Dict[str, Any], Path]] = []
+        scanned_dirs = 0
+        scan_limit_reached = False
+
+        while queue and not scan_limit_reached:
+            cur_dir, cur_rel, cur_depth = queue.popleft()
+            if cur_depth >= max_depth:
+                continue
+
+            try:
+                with os.scandir(cur_dir) as it:
+                    for entry in it:
+                        if entry.name.startswith('.'):
+                            continue
+                        try:
+                            is_sym = entry.is_symlink()
+                            if not entry.is_dir(follow_symlinks=True):
+                                continue
+                            resolved_entry = Path(entry.path).resolve() if is_sym else (cur_dir / entry.name)
+                            if is_sym and not resolved_entry.is_relative_to(root_dir):
+                                continue
+                        except OSError:
+                            continue
+
+                        if resolved_entry in visited_real_paths:
+                            continue
+                        visited_real_paths.add(resolved_entry)
+
+                        scanned_dirs += 1
+                        if scanned_dirs > self.MAX_REMOTE_SEARCH_SCAN_DIRS:
+                            scan_limit_reached = True
+                            break
+
+                        next_depth = cur_depth + 1
+                        next_rel = f"{cur_rel}/{entry.name}" if cur_rel else entry.name
+                        name_lower = entry.name.lower()
+                        rel_lower = next_rel.lower()
+
+                        if all(tok in rel_lower for tok in tokens):
+                            if name_lower == normalized_query:
+                                rank = 0
+                            elif name_lower.startswith(normalized_query):
+                                rank = 1
+                            elif normalized_query in name_lower:
+                                rank = 2
+                            elif all(tok in name_lower for tok in tokens):
+                                rank = 3
+                            else:
+                                rank = 4
+
+                            matches.append((
+                                (rank, next_depth, rel_lower),
+                                {
+                                    'name': entry.name,
+                                    'path': next_rel,
+                                    'display_path': self._format_remote_display(next_rel),
+                                },
+                                resolved_entry,
+                            ))
+
+                        if next_depth < max_depth:
+                            queue.append((resolved_entry, next_rel, next_depth))
+            except OSError:
+                continue
+
+        matches.sort(key=lambda item: item[0])
+        total_matched = len(matches)
+        directories: List[Dict[str, Any]] = []
+        for _, item_data, resolved_entry in matches[:effective_limit]:
+            child_dir_count, child_file_count = self._count_dir_children(resolved_entry, root_dir)
+            item_data['dir_count'] = child_dir_count
+            item_data['file_count'] = child_file_count
+            directories.append(item_data)
+
+        return {
+            'root_display': self._remote_root_display(),
+            'query': cleaned_query,
+            'directories': directories,
+            'matched_count': len(directories),
+            'total_matched': total_matched,
+            'truncated': total_matched > len(directories) or scan_limit_reached,
+            'max_depth': max_depth,
         }
 
     def create_remote_dir(self, parent_path: Optional[str], name: Optional[str]) -> Dict[str, Any]:
@@ -844,6 +965,24 @@ def remote_dirs_api():
         return APIResponse.error(f"远端目录操作失败: {str(e)}", 500)
 
 
+@app.route('/remote/dirs/search', methods=['GET'])
+def remote_dirs_search_api():
+    """从远端根目录查找下载目录（严格限定在 DOWNLOADS_DIR 内）"""
+    try:
+        query = request.args.get('q', '')
+        limit = _parse_int(request.args.get('limit', ''), api_service.DEFAULT_REMOTE_SEARCH_LIMIT)
+        result = api_service.search_remote_dirs(query=query, limit=limit)
+        return APIResponse.success(result, "查找远端目录成功")
+    except ValueError as e:
+        return APIResponse.error(str(e), 400)
+    except PermissionError as e:
+        api_service.logger.error(f"远端目录权限不足: {e}")
+        return APIResponse.error("远端目录权限不足，无法操作", 403)
+    except Exception as e:
+        api_service.logger.error(f"查找远端目录异常: {e}\n{traceback.format_exc()}")
+        return APIResponse.error(f"查找远端目录失败: {str(e)}", 500)
+
+
 @app.route('/download', methods=['GET', 'POST'])
 @app.route('/Download', methods=['GET', 'POST'])  # 向后兼容
 def download_music_api():
@@ -1136,6 +1275,7 @@ def api_info():
                 '/album': 'GET/POST - 获取专辑详情',
                 '/download': 'GET(仅本地)/POST - 下载音乐（支持本地/远端）',
                 '/remote/dirs': 'GET/POST - 浏览或新建远端下载目录',
+                '/remote/dirs/search': 'GET - 查找远端下载目录',
                 '/qr/status': 'GET - 查询登录状态',
                 '/qr/create': 'GET/POST - 生成登录二维码',
                 '/qr/check': 'GET/POST - 轮询二维码登录状态',
@@ -1187,6 +1327,7 @@ def start_api_server():
             print(f"  ├─ POST /album         - 获取专辑详情")
             print(f"  ├─ POST /download      - 下载音乐（支持本地/远端）")
             print(f"  ├─ GET  /remote/dirs   - 浏览远端目录（POST 新建目录）")
+            print(f"  ├─ GET  /remote/dirs/search - 查找远端目录")
             print(f"  ├─ GET  /qr/status     - 查询登录状态")
             print(f"  ├─ POST /qr/create     - 生成登录二维码")
             print(f"  ├─ GET  /qr/check      - 轮询二维码登录状态")
